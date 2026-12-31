@@ -1,9 +1,3 @@
+__pycache__/
 src/rec
 src/images.dylib
-src/pstat
-__pycache__/
-*.data
-*.data.d/
-*.dSYM/
-.DS_Store
-experiments/pmitest

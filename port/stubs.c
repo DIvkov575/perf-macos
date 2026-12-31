@@ -51,11 +51,12 @@ static int native(int argc, const char **argv) {
 int cmd_record(int argc, const char **argv) { return native(argc, argv); }
 int cmd_stat(int argc, const char **argv) { return native(argc, argv); }
 int cmd_list(int argc, const char **argv) { return native(argc, argv); }
+int cmd_top(int argc, const char **argv) { return native(argc, argv); }
 static int no(const char **argv) {
     fprintf(stderr, "perf: '%s' needs Linux kernel features and is not available on macOS\n", argv[0]);
     return 1;
 }
 #define NO(f) int f(int argc, const char **argv) { (void)argc; return no(argv); }
 
-NO(cmd_ftrace) NO(cmd_kallsyms) NO(cmd_top) NO(cmd_kvm) NO(cmd_inject) NO(cmd_mem)
+NO(cmd_ftrace) NO(cmd_kallsyms) NO(cmd_kvm) NO(cmd_inject) NO(cmd_mem)
 NO(cmd_data) NO(cmd_c2c) NO(cmd_daemon) NO(cmd_bench) NO(cmd_test) NO(cmd_probe)

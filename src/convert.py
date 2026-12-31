@@ -4,6 +4,26 @@ import bisect, ctypes, glob, hashlib, os, struct, subprocess, tempfile
 
 ARM64 = 0x0100000C
 CONTEXT_USER = (1 << 64) - 512
+# symbol files live here, not next to perf.data, so a recording can be moved or renamed
+SYMBOLS = os.path.expanduser("~/.cache/macperf-symbols")
+
+
+def shared_cache_images():
+    """[(load address, path)] of every image in the dyld shared cache, read from our own mapping."""
+    libc = ctypes.CDLL(None)
+    size = ctypes.c_size_t()
+    libc._dyld_get_shared_cache_range.restype = ctypes.c_void_p
+    base = libc._dyld_get_shared_cache_range(ctypes.byref(size))
+    if not base:
+        return []
+    mem = lambda off, n: ctypes.string_at(base + off, n)
+    slide = base - struct.unpack("<Q", mem(struct.unpack("<I", mem(0x10, 4))[0], 8))[0]
+    table, count = struct.unpack("<QQ", mem(0x88, 16))
+    out = []
+    for i in range(count):
+        _, addr, _, name = struct.unpack("<16sQII", mem(table + 32 * i, 32))
+        out.append((addr + slide, ctypes.string_at(base + name).decode()))
+    return out
 
 
 def parse_macho(read, base=0):
@@ -116,7 +136,7 @@ def write_elf(out, vm, vmsize, text, syms, dwarf):
         end = addrs[i + 1] if i + 1 < len(addrs) else vm + vmsize
         symtab += struct.pack("<IBBHQQ", len(strtab), 0x12, 0, 1, a, end - a)
         strtab += syms[a] + b"\0"
-    body = text.ljust(vmsize, b"\0")
+    body = vmsize                  # left as a hole; fill_text() adds the sampled functions
     # name, type, flags, addr, data, link, info, entsize
     secs = [(".text", 1, 6, vm, body, 0, 0, 0),
             (".symtab", 2, 0, 0, bytes(symtab), 3, 1, 24),
@@ -133,18 +153,34 @@ def write_elf(out, vm, vmsize, text, syms, dwarf):
         pad = -pos % 8
         blob += bytes(pad)
         pos += pad
-        headers.append(struct.pack("<IIQQQQIIQQ", nameoff, typ, flags, addr, pos, len(data), link, info, 4 if n == ".text" else 1, ent))
-        blob += data
-        pos += len(data)
+        headers.append(struct.pack("<IIQQQQIIQQ", nameoff, typ, flags, addr, pos, data if n == ".text" else len(data), link, info, 4 if n == ".text" else 1, ent))
+        if n != ".text":
+            blob += data
+        pos += data if n == ".text" else len(data)
     shoff = pos + (-pos % 8)
     ident = b"\x7fELF\x02\x01\x01" + bytes(9)
     ehdr = ident + struct.pack("<HHIQQQIHHHHHH", 3, 183, 1, 0, 64, shoff, 0, 64, 56, 1, 64, len(headers), len(headers) - 1)
     phdr = struct.pack("<IIQQQQQQ", 1, 5, TEXT_OFF, vm, vm, vmsize, vmsize, 0x4000)
     with open(out, "wb") as f:
-        f.write((ehdr + phdr).ljust(TEXT_OFF, b"\0"))
+        f.write(ehdr + phdr)
+        f.seek(TEXT_OFF + vmsize)                  # sparse: large apps would cost hundreds of MB each
         f.write(blob)
         f.write(bytes(shoff - pos))
         f.write(b"".join(headers))
+
+
+def fill_text(elf, vm, vmsize, text, syms, hits):
+    """Write the code of every function containing one of the addresses in hits."""
+    starts = sorted(syms)
+    with open(elf, "r+b") as f:
+        for a in hits:
+            i = bisect.bisect_right(starts, a)
+            lo = starts[i - 1] if i else vm
+            hi = starts[i] if i < len(starts) else vm + vmsize
+            if hi - lo > 0x10000:                  # stripped binary: no real function bounds
+                lo, hi = max(lo, a - 0x800), min(hi, a + 0x800)
+            f.seek(TEXT_OFF + lo - vm)
+            f.write(text[lo - vm:hi - vm])
 
 
 def rec(typ, misc, body):
@@ -157,22 +193,23 @@ def cstr(s):
 
 
 def write_perf_data(path, events, comm, maps, samples, callchain):
-    """events: [(name, period)]; maps: [(pid, start, len, pgoff, file)];
+    """events: [(name, period, type, config)]; comm: {pid: name}; maps: [(pid, start, len, pgoff, file)];
     samples: [(event, pid, tid, time, ip, chain)]"""
     stype = (1 << 16) | 1 | 2 | 4 | (1 << 8) | ((1 << 5) if callchain else 0)
     flags = (1 << 5) | (1 << 6) | (1 << 8) | (1 << 9)
 
-    def attr(i, period):
-        return struct.pack("<IIQQQQQIIQ", 0, 64, i, period, stype, 0, flags, 0, 0, 0)
+    def attr(i):
+        _, period, typ, config = events[i]
+        return struct.pack("<IIQQQQQIIQ", typ, 64, config, period, stype, 0, flags, 0, 0, 0)
 
     ids = b"".join(struct.pack("<Q", i + 1) for i in range(len(events)))
     ids_off = 104
     attrs_off = ids_off + len(ids)
-    attrs = b"".join(attr(i, p) + struct.pack("<QQ", ids_off + 8 * i, 8) for i, (_, p) in enumerate(events))
+    attrs = b"".join(attr(i) + struct.pack("<QQ", ids_off + 8 * i, 8) for i in range(len(events)))
     data = bytearray()
     threads = {(m[0], m[0]) for m in maps} | {(s[1], s[2] & 0xFFFFFFFF) for s in samples}
     for pid, tid in sorted(threads):
-        data += rec(3, 2, struct.pack("<II", pid, tid) + cstr(comm[:15]))
+        data += rec(3, 2, struct.pack("<II", pid, tid) + cstr(comm.get(pid, "?")[:15]))
     for pid, start, size, pgoff, file in maps:
         data += rec(10, 2, struct.pack("<IIQQQIIQQII", pid, pid, start, size, pgoff, 0, 0, 0, 0, 5, 2) + cstr(file))
     for ev, pid, tid, time, ip, chain in sorted(samples, key=lambda s: s[3]):
@@ -182,9 +219,9 @@ def write_perf_data(path, events, comm, maps, samples, callchain):
         data += rec(9, 2, body)
     data_off = attrs_off + len(attrs)
     desc = struct.pack("<II", len(events), 64)
-    for i, (name, p) in enumerate(events):
-        s = cstr(name)
-        desc += attr(i, p) + struct.pack("<II", 1, len(s)) + s + struct.pack("<Q", i + 1)
+    for i, event in enumerate(events):
+        s = cstr(event[0])
+        desc += attr(i) + struct.pack("<II", 1, len(s)) + s + struct.pack("<Q", i + 1)
     ncpu = os.cpu_count()
     arch = cstr("aarch64")
     feats = [(6, struct.pack("<I", len(arch)) + arch), (7, struct.pack("<II", ncpu, ncpu)), (12, desc)]
@@ -201,22 +238,30 @@ def write_perf_data(path, events, comm, maps, samples, callchain):
         f.write(header + ids + attrs + data + table + blobs)
 
 
-def convert(workdir, outpath, events, comm, callchain):
-    symdir = outpath + ".d"
-    os.makedirs(symdir, exist_ok=True)
+def convert(workdir, outpath, events, default_comm, callchain):
+    os.makedirs(SYMBOLS, exist_ok=True)
+    cached = shared_cache_images()
+    comm = {}
     images = {}                                   # pid -> [(load, slide, path)]
     for f in glob.glob(workdir + "/maps.*"):
         rows = {}
         for line in open(f):
             load, slide, path = line.rstrip("\n").split("\t", 2)
             rows[int(load, 16)] = (int(slide, 16), path)
-        images[int(f.rsplit(".", 1)[1])] = sorted((l, s, p) for l, (s, p) in rows.items())
+        images[int(f.rsplit(".", 1)[1])] = rows
     raw = []
     for line in open(workdir + "/samples"):
         p = line.split()
         if len(p) >= 5:
             raw.append((int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4], 16), [int(x, 16) & 0x7FFFFFFFFFFF for x in p[5:]]))
-    loaded, failed = {}, set()
+    for pid in {r[1] for r in raw}:
+        rows = images.get(pid, {})
+        for load, path in cached:                      # same address in every process
+            rows.setdefault(load, (0, path))
+        images[pid] = sorted((l, s, p) for l, (s, p) in rows.items())
+        name = workdir + "/comm.%d" % pid
+        comm[pid] = (open(name).read() if os.path.exists(name) else "") or default_comm
+    loaded, failed, contents, hits = {}, set(), {}, {}
 
     def image_at(pid, addr):
         rows = images.get(pid, [])
@@ -227,11 +272,14 @@ def convert(workdir, outpath, events, comm, callchain):
         if path not in loaded and path not in failed:
             try:
                 vm, vmsize, text, syms, dwarf = load_image(path, load)
-                dest = os.path.join(symdir, hashlib.sha1(path.encode()).hexdigest()[:8])
+                key = hashlib.sha1(path.encode() + text).hexdigest()[:16]
+                dest = os.path.join(SYMBOLS, key)
                 os.makedirs(dest, exist_ok=True)
                 elf = os.path.join(dest, os.path.basename(path))
-                write_elf(elf, vm, vmsize, text, syms, dwarf)
+                if not os.path.exists(elf):
+                    write_elf(elf, vm, vmsize, text, syms, dwarf)
                 loaded[path] = (vmsize, elf, vm, sorted(syms))
+                contents[path] = (text, syms)
             except Exception as e:
                 failed.add(path)
                 print("perf: no symbols for %s: %s" % (path, e))
@@ -249,6 +297,10 @@ def convert(workdir, outpath, events, comm, callchain):
 
     used, samples = set(), []
     for ev, pid, tid, time, pc, frames in raw:
+        if not pc:                                     # timer sample: the stack's top is the PC
+            if not frames:
+                continue
+            pc = frames[0]
         chain = [pc]
         if len(frames) >= 2:
             # kperf layout: [pc, return addresses..., link register]. A leaf function has no
@@ -261,7 +313,11 @@ def convert(workdir, outpath, events, comm, callchain):
             hit = image_at(pid, a)
             if hit:
                 used.add((pid,) + hit)
+                hits.setdefault(hit[1], set()).add(a - hit[0] + loaded[hit[1]][2])
         samples.append((ev, pid, tid, time, pc, chain))
+    for path, addrs in hits.items():
+        vmsize, elf, vm, _ = loaded[path]
+        fill_text(elf, vm, vmsize, *contents[path], addrs)
     maps = [(pid, load, loaded[path][0], TEXT_OFF, loaded[path][1]) for pid, load, path in sorted(used)]
     write_perf_data(outpath, events, comm, maps, samples, callchain)
     return len(samples)

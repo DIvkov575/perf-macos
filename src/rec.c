@@ -3,12 +3,17 @@
  * Installed root-owned and runnable with `sudo -n`, so it trusts nothing from its caller:
  * the user comes from SUDO_UID, files are created with that user's rights, and only that
  * user's processes are recorded.
- * usage: rec OUTDIR STACKS slot:selector:period[,...] -- cmd args   */
+ * usage: rec OUTDIR [-g] (-e slot:selector:period,... | -F hz) [-p pid | -a] [-C cpu,...] [-- cmd args]
+ * Output in OUTDIR: samples ("event pid tid time pc frames..."), maps.<pid>, comm.<pid>,
+ * stat ("cycles instructions cpu_ns faults elapsed_ns"). */
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <grp.h>
+#include <libproc.h>
+#include <mach/vm_prot.h>
+#include <sys/resource.h>
 #include <mach/mach_time.h>
 #include <pwd.h>
 #include <signal.h>
@@ -28,6 +33,7 @@ typedef struct { int nkdbufs, nolog; unsigned flags; int nkdthreads, bufid; } kb
 #define MAXF 512
 #define IMAGES "/Library/macperf/images.dylib"
 static uid_t uid; static gid_t gid;
+static int target_pid, all_procs, timer_mode; static uint64_t cpu_mask[4]; static int cpu_filter;
 static volatile sig_atomic_t stop;
 static void on_signal(int s) { (void)s; stop = 1; }
 static int owned_by_user(int pid) {
@@ -38,7 +44,7 @@ static int owned_by_user(int pid) {
 
 typedef struct { uint64_t tid, ts, pc, frames[MAXF]; int ev, pid, want, have, live; } pend;
 static pend pends[1024];
-static struct { uint64_t tid, ts, pc; int ev, pid, live; } cpu[256];
+static struct { uint64_t tid, ts, pc; int ev, pid, live, ustack; } cpu[256];
 static FILE *out;
 static const char *dir;
 static long nsamples;
@@ -60,31 +66,64 @@ static pend *slot(uint64_t tid) {
     pends[tid % 1024].live = 0; pends[tid % 1024].tid = tid;
     return &pends[tid % 1024];
 }
-static int tracked(int pid) {          /* did this process load our image logger? */
+/* A process we attached to never loaded images.dylib: list its mapped executables from outside. */
+static void describe(int pid) {
+    char p[1100], name[256] = "";
+    if (setegid(gid) || seteuid(uid)) return;                 /* files are created as the user */
+    proc_name(pid, name, sizeof name);
+    snprintf(p, sizeof p, "%s/comm.%d", dir, pid);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd >= 0) { write(fd, name, strlen(name)); close(fd); }
+    snprintf(p, sizeof p, "%s/maps.%d", dir, pid);
+    if ((target_pid || all_procs) && (fd = open(p, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0600)) >= 0) {
+        struct proc_regionwithpathinfo r;
+        for (uint64_t a = 0; proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, a, &r, sizeof r) == sizeof r;
+             a = r.prp_prinfo.pri_address + r.prp_prinfo.pri_size) {
+            const char *path = r.prp_vip.vip_path;
+            if (!(r.prp_prinfo.pri_protection & VM_PROT_EXECUTE) || !path[0] || r.prp_prinfo.pri_offset || strstr(path, "dyld_shared_cache")) continue;
+            char line[1200];
+            int n = snprintf(line, sizeof line, "%llx\t0\t%s\n", r.prp_prinfo.pri_address, path);
+            write(fd, line, n);
+        }
+        close(fd);
+    }
+    seteuid(0); setegid(0);
+}
+static int tracked(int pid) {          /* may we record this process? */
     static int yes[4096]; static int n;
     for (int i = 0; i < n; i++) if (yes[i] == pid) return 1;
-    char p[1024]; snprintf(p, sizeof p, "%s/maps.%d", dir, pid);
-    if (access(p, F_OK) || !owned_by_user(pid)) return 0;
+    if (target_pid && pid != target_pid) return 0;
+    if (!target_pid && !all_procs) {                     /* launched: must have loaded images.dylib */
+        char p[1024]; snprintf(p, sizeof p, "%s/maps.%d", dir, pid);
+        if (access(p, F_OK)) return 0;
+    }
+    if (pid == getpid() || !owned_by_user(pid)) return 0;
     if (n < 4096) yes[n++] = pid;
+    describe(pid);
     return 1;
 }
 static void handle(const kd_buf *e) {
     unsigned c = e->cpuid & 255, id = e->debugid & ~3u, fn = e->debugid & 3;
     if (id == ID(6, 0) && fn == 1) {                              /* overflow interrupt */
         unsigned counter = (e->a1 >> 32) & 0xffff;
+        cpu[c].ustack = 0;
         cpu[c].live = counter < 16; cpu[c].pid = -1;
         cpu[c].tid = e->tid; cpu[c].ts = e->ts; cpu[c].pc = e->a3; cpu[c].ev = slot_ev[counter & 15];
+    } else if (timer_mode && id == ID(0, 0) && fn == 1) {          /* timer sample begins */
+        cpu[c].live = 1; cpu[c].ustack = 0; cpu[c].pid = -1; cpu[c].tid = e->tid; cpu[c].ts = e->ts; cpu[c].pc = 0; cpu[c].ev = 0;
     } else if (id == ID(1, 1) && cpu[c].live && cpu[c].tid == e->tid) {   /* PERF_TI_DATA */
         cpu[c].pid = (int)e->a1;
     } else if (id == ID(0, 0) && fn == 2 && cpu[c].live && cpu[c].tid == e->tid) {  /* release kernels log no handler-end event */
         cpu[c].live = 0;
-        if (cpu[c].pid > 0 && tracked(cpu[c].pid)) {
+        int wanted = !cpu_filter || (cpu_mask[c / 64] >> (c % 64) & 1);
+        if (!cpu[c].ustack && wanted && cpu[c].pid > 0 && tracked(cpu[c].pid)) {
             pend *p = slot(cpu[c].tid);
             emit(p);
             p->live = 1; p->ev = cpu[c].ev; p->pid = cpu[c].pid; p->ts = cpu[c].ts; p->pc = cpu[c].pc;
             p->want = p->have = 0;
         }
     } else if (id == ID(2, 6)) {                                  /* user stack header */
+        cpu[c].ustack = 1;                       /* this block delivers a stack, it is not a new sample */
         pend *p = slot(e->tid);
         if (p->live) { p->want = e->a2 > MAXF ? MAXF : (int)e->a2; p->have = 0; if (!p->want) emit(p); }
     } else if (id == ID(2, 4)) {                                  /* user stack frames */
@@ -105,23 +144,40 @@ static void *fw;
 #define CHECK(call) do { if (call) { fprintf(stderr, "perf: %s failed: %s\n", #call, strerror(errno)); goto done; } } while (0)
 
 int main(int argc, char **argv) {
-    if (argc < 6 || strcmp(argv[4], "--")) return 2;
     const char *su = getenv("SUDO_UID"), *sg = getenv("SUDO_GID");
     uid = su ? (uid_t)atoi(su) : 0; gid = sg ? (gid_t)atoi(sg) : 0;
     struct passwd *pw = getpwuid(uid);
     if (geteuid() || !uid || !pw) { fprintf(stderr, "perf: recorder must be started with sudo by a normal user\n"); return 1; }
+    if (argc < 3) return 2;
     dir = argv[1];
     struct stat ds;
     if (dir[0] != '/' || lstat(dir, &ds) || !S_ISDIR(ds.st_mode) || ds.st_uid != uid) { fprintf(stderr, "perf: bad work directory\n"); return 1; }
     if (initgroups(pw->pw_name, gid)) { perror("initgroups"); return 1; }
-    int stacks = atoi(argv[2]), rc = 1, wrapped = 0;
+
+    int stacks = 0, rc = 1, wrapped = 0, ev = 0, i = 2; unsigned long hz = 0;
     uint64_t cfg[32] = {0}, per[32] = {0}; uint32_t act[32] = {0};
-    int ev = 0;
-    for (char *s = strtok(argv[3], ","); s; s = strtok(NULL, ","), ev++) {
-        unsigned k; unsigned long long sel, period;
-        if (sscanf(s, "%u:%llu:%llu", &k, &sel, &period) != 3 || k > 7 || ev > 7 || period < 1000) return 2;
-        cfg[k] = sel | 0x20000; per[k] = period; act[k] = 1; slot_ev[k + 2] = ev;
+    char **cmd = NULL;
+    for (; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) { if (i + 1 < argc) cmd = argv + i + 1; break; }
+        else if (!strcmp(argv[i], "-g")) stacks = 1;
+        else if (!strcmp(argv[i], "-a")) all_procs = 1;
+        else if (!strcmp(argv[i], "-p") && i + 1 < argc) target_pid = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-F") && i + 1 < argc) hz = strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "-C") && i + 1 < argc) {
+            for (char *s = strtok(argv[++i], ","); s; s = strtok(NULL, ",")) { unsigned c = atoi(s); if (c < 256) cpu_mask[c / 64] |= 1ULL << (c % 64); }
+            cpu_filter = 1;
+        } else if (!strcmp(argv[i], "-e") && i + 1 < argc) {
+            for (char *s = strtok(argv[++i], ","); s; s = strtok(NULL, ","), ev++) {
+                unsigned k; unsigned long long sel, period;
+                if (sscanf(s, "%u:%llu:%llu", &k, &sel, &period) != 3 || k > 7 || ev > 7 || period < 1000) return 2;
+                cfg[k] = sel | 0x20000; per[k] = period; act[k] = 1; slot_ev[k + 2] = ev;
+            }
+        } else return 2;
     }
+    timer_mode = hz != 0;
+    if ((!ev) == (!hz) || hz > 20000) { fprintf(stderr, "perf: need events, or a frequency up to 20000 Hz\n"); return 2; }
+    if (target_pid && !owned_by_user(target_pid)) { fprintf(stderr, "perf: process %d does not exist or is not yours\n", target_pid); return 1; }
+    if (!cmd && !target_pid && !all_procs) return 2;
     mach_timebase_info(&tb);
     fw = dlopen("/System/Library/PrivateFrameworks/kperf.framework/kperf", RTLD_LAZY);
     if (!fw) { fprintf(stderr, "perf: %s\n", dlerror()); return 1; }
@@ -137,6 +193,10 @@ int main(int argc, char **argv) {
     FN(int, kperf_action_filter_set_by_pid, uint32_t, int32_t);
     FN(int, kperf_sample_set, uint32_t);
     FN(int, kperf_reset, void);
+    FN(int, kperf_timer_count_set, uint32_t);
+    FN(int, kperf_timer_count_get, uint32_t *);
+    FN(int, kperf_timer_period_set, uint32_t, uint64_t);
+    FN(int, kperf_timer_action_set, uint32_t, uint32_t);
 
     char path[1024]; snprintf(path, sizeof path, "%s/samples", dir);
     if (setegid(gid) || seteuid(uid)) return 1;          /* create the file as the user */
@@ -145,7 +205,7 @@ int main(int argc, char **argv) {
     out = ofd < 0 ? NULL : fdopen(ofd, "w");
     if (!out) { perror(path); return 1; }
     int go[2]; if (pipe(go)) return 1;
-    pid_t child = fork();
+    pid_t child = cmd ? fork() : -1;
     if (!child) {
         char c; close(go[1]);
         if (read(go[0], &c, 1) != 1) _exit(1);
@@ -159,25 +219,35 @@ int main(int argc, char **argv) {
             fclose(ef);
         }
         setenv("MACPERF_DIR", dir, 1);
-        setenv("DYLD_INSERT_LIBRARIES", IMAGES, 1);
-        execvp(argv[5], argv + 5);
-        perror(argv[5]); _exit(127);
+        if (!target_pid && !all_procs) setenv("DYLD_INSERT_LIBRARIES", IMAGES, 1);
+        execvp(cmd[0], cmd);
+        perror(cmd[0]); _exit(127);
     }
     close(go[0]);
-    signal(SIGINT, SIG_IGN);                 /* Ctrl-C ends the target; we then finish normally */
+    /* Ctrl-C ends a launched command; without one it ends the recording */
+    signal(SIGINT, cmd ? SIG_IGN : on_signal);
     signal(SIGTERM, on_signal); signal(SIGHUP, on_signal); signal(SIGQUIT, on_signal); signal(SIGPIPE, SIG_IGN);
     kd_buf *buf = malloc(NBUF * sizeof *buf);
     CHECK(kpc_force_all_ctrs_set(1));
-    CHECK(kpc_set_config(2, cfg));
-    CHECK(kpc_set_period(2, per));          /* must precede set_counting or the old period is used */
-    CHECK(kpc_set_counting(2));
-    CHECK(kpc_set_thread_counting(2));
+    if (ev) {
+        CHECK(kpc_set_config(2, cfg));
+        CHECK(kpc_set_period(2, per));      /* must precede set_counting or the old period is used */
+        CHECK(kpc_set_counting(2));
+        CHECK(kpc_set_thread_counting(2));
+    }
     uint32_t nact = 0;
     CHECK(kperf_action_count_get(&nact));
     if (nact < 1) CHECK(kperf_action_count_set(1));
-    CHECK(kperf_action_samplers_set(1, 1 | (stacks ? 8 : 0)));
+    CHECK(kperf_action_samplers_set(1, 1 | (stacks || timer_mode ? 8 : 0)));   /* a timer sample has no other PC */
     CHECK(kperf_action_filter_set_by_pid(1, -1));
-    CHECK(kpc_set_actionid(2, act));
+    if (ev) CHECK(kpc_set_actionid(2, act));
+    else {
+        uint32_t nt = 0;
+        CHECK(kperf_timer_count_get(&nt));
+        if (nt < 1) CHECK(kperf_timer_count_set(1));
+        CHECK(kperf_timer_period_set(0, 1000000000ULL * tb.denom / tb.numer / hz));
+        CHECK(kperf_timer_action_set(0, 1));
+    }
     kd(KERN_KDREMOVE, 0, NULL, NULL);
     CHECK(kd(KERN_KDSETBUF, NBUF, NULL, NULL));
     CHECK(kd(KERN_KDSETUP, 0, NULL, NULL));
@@ -186,13 +256,24 @@ int main(int argc, char **argv) {
     CHECK(kd(KERN_KDSETREG, 0, &reg, &sz));
     CHECK(kperf_sample_set(1));
     CHECK(kd(KERN_KDENABLE, 1, NULL, NULL));
-    write(go[1], "g", 1);
-    for (int fin = 0, st; !fin || fin++ < 3;) {          /* two extra drains after exit */
-        if (!fin && waitpid(child, &st, WNOHANG) == child) {
-            fin = 1; rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    struct rusage_info_v4 before = {0}, after = {0}; struct rusage ru = {0};
+    if (target_pid) proc_pid_rusage(target_pid, RUSAGE_INFO_V4, (rusage_info_t *)&before);
+    uint64_t t0 = mach_absolute_time();
+    if (cmd) write(go[1], "g", 1);
+    for (int fin = 0, st; !fin || fin++ < 3;) {          /* two extra drains after the end */
+        if (!fin && cmd) {
+            siginfo_t si = {0};
+            if (!waitid(P_PID, child, &si, WEXITED | WNOWAIT | WNOHANG) && si.si_pid == child) {
+                if (!target_pid) proc_pid_rusage(child, RUSAGE_INFO_V4, (rusage_info_t *)&after);
+                wait4(child, &st, 0, &ru);
+                fin = 1; rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+            }
         }
+        if (!fin && (stop || (!cmd && target_pid && kill(target_pid, 0)))) {
+            if (cmd) kill(child, SIGKILL); else { fin = 1; rc = 0; }
+        }
+        if (fin == 1 && target_pid) proc_pid_rusage(target_pid, RUSAGE_INFO_V4, (rusage_info_t *)&after);
         usleep(20000);
-        if (stop && !fin) kill(child, SIGKILL);
         kbufinfo bi; size_t bl = sizeof bi;
         if (!kd(KERN_KDGETBUF, 0, &bi, &bl) && (bi.flags & 0x8)) wrapped++;
         size_t len = NBUF * sizeof *buf;
@@ -200,8 +281,19 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < len; i++) handle(&buf[i]);
     }
     for (int i = 0; i < 1024; i++) emit(&pends[i]);
+    uint64_t elapsed = (mach_absolute_time() - t0) * tb.numer / tb.denom;
+    snprintf(path, sizeof path, "%s/stat", dir);
+    if (!setegid(gid) && !seteuid(uid)) {
+        int sfd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (sfd >= 0) {
+            dprintf(sfd, "%llu %llu %llu %ld %llu\n", after.ri_cycles - before.ri_cycles, after.ri_instructions - before.ri_instructions,
+                    (after.ri_user_time + after.ri_system_time - before.ri_user_time - before.ri_system_time) * tb.numer / tb.denom,
+                    ru.ru_minflt + ru.ru_majflt, elapsed);
+            close(sfd);
+        }
+        seteuid(0); setegid(0);
+    }
     if (wrapped) fprintf(stderr, "perf: WARNING: trace buffer wrapped, samples were lost. Use a larger -c.\n");
-    fprintf(stderr, "[ perf record: %ld samples ]\n", nsamples);
 done:
     kd(KERN_KDENABLE, 0, NULL, NULL);
     kperf_sample_set(0);

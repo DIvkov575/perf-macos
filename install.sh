@@ -9,7 +9,7 @@ share="$HOME/.local/share/macperf"
 bin="$HOME/.local/bin"
 
 if [ "${1:-}" = --uninstall ]; then
-    rm -rf "$share" "$bin/perf" "$work"
+    rm -rf "$share" "$bin/perf" "$work" "$HOME/.cache/macperf-symbols"
     [ ! -e /Library/macperf ] || osascript -e 'do shell script "rm -rf /Library/macperf /etc/sudoers.d/macperf" with prompt "Remove the perf root recorder" with administrator privileges'
     echo "perf removed"
     exit 0
@@ -23,8 +23,8 @@ rm -rf "$share"; mkdir -p "$share/src" "$share/share/doc/perf-tip" "$bin"
 install -m 755 "$work/out/perf" "$share/perf"
 install -m 755 "$repo/perf-mac" "$share/perf-mac"
 install -m 644 "$work/linux/tools/perf/Documentation/tips.txt" "$share/share/doc/perf-tip/tips.txt"
-for f in convert.py Makefile pstat.c rec.c images.c; do install -m 644 "$repo/src/$f" "$share/src/$f"; done
-for f in pstat rec images.dylib; do install -m 755 "$repo/src/$f" "$share/src/$f"; done
+for f in convert.py Makefile rec.c images.c; do install -m 644 "$repo/src/$f" "$share/src/$f"; done
+for f in rec images.dylib; do install -m 755 "$repo/src/$f" "$share/src/$f"; done
 ln -sf "$share/perf" "$bin/perf"
 
 # the root recorder is only reinstalled (password) when it actually changed
