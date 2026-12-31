@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""perf for macOS. record/stat/list run here (kperf); report/annotate/script are real Linux perf."""
+import getpass, os, plistlib, shlex, shutil, signal, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SRC = os.path.join(HERE, "src")
+HELPER = "/Library/macperf/rec"
+sys.path.insert(0, SRC)
+import convert
+
+# name -> (kpep event, default period)
+ALIASES = {
+    "cycles": ("CORE_ACTIVE_CYCLE", 1000000),
+    "instructions": ("INST_ALL", 1000000),
+    "branches": ("INST_BRANCH", 100000),
+    "branch-misses": ("BRANCH_MISPRED_NONSPEC", 10000),
+    "cache-misses": ("L1D_CACHE_MISS_LD_NONSPEC", 10000),
+    "L1-dcache-load-misses": ("L1D_CACHE_MISS_LD_NONSPEC", 10000),
+    "L1-dcache-store-misses": ("L1D_CACHE_MISS_ST_NONSPEC", 10000),
+    "dTLB-load-misses": ("L1D_TLB_MISS_NONSPEC", 1000),
+    "L1-icache-load-misses": ("L1I_CACHE_MISS_DEMAND", 1000),
+    "iTLB-load-misses": ("L1I_TLB_MISS_DEMAND", 1000),
+}
+
+
+def die(msg):
+    sys.exit("perf: " + msg)
+
+
+def database():
+    keys = ("hw.cputype", "hw.cpusubtype", "hw.cpufamily")
+    t, s, f = (int(subprocess.check_output(["sysctl", "-n", k])) & 0xFFFFFFFF for k in keys)
+    with open("/usr/share/kpep/cpu_%x_%x_%x.plist" % (t, s, f), "rb") as fh:
+        return plistlib.load(fh)["system"]["cpu"]["events"]
+
+
+def assign(names):
+    """name list -> [(name, slot, selector, default_period)]. Slot = counter number - 2."""
+    db, wanted = database(), []
+    for n in names:
+        base = n[:-2] if n.endswith(":u") else n
+        kpep, period = ALIASES.get(base, (base, 10000))
+        if kpep not in db or "number" not in db[kpep]:
+            die("event '%s' is not supported on this CPU (see: perf list)" % n)
+        mask = db[kpep].get("counters_mask", 0b1111111100)
+        wanted.append((bin(mask).count("1"), n, mask, db[kpep]["number"], period))
+    free, out = list(range(8)), {}
+    for _, n, mask, sel, period in sorted(wanted, key=lambda w: w[0]):
+        # precise-PC counters are 5..7 (slots 3..5): use them first
+        for slot in sorted(free, key=lambda s: (s not in (3, 4, 5), s)):
+            if mask >> (slot + 2) & 1:
+                free.remove(slot)
+                out[n] = (n, slot, sel, period)
+                break
+        else:
+            die("no free counter for '%s'; ask for fewer events" % n)
+    return [out[n] for n in names]
+
+
+def run_recorder(workdir, events, periods, stacks, cmd):
+    spec = ",".join("%d:%d:%d" % (e[1], e[2], p) for e, p in zip(events, periods))
+    exe = shutil.which(cmd[0])
+    if not exe:
+        die("command not found: " + cmd[0])
+    if os.path.realpath(exe).startswith(("/usr/bin/", "/bin/", "/sbin/", "/System/")):
+        die("%s is an Apple system binary; macOS will not let it be profiled" % exe)
+    if not os.path.exists(HELPER):
+        die("the recorder is not installed; run: %s install" % os.path.realpath(__file__))
+    with open(os.path.join(workdir, "env"), "wb") as f:
+        f.write(b"".join(k + b"=" + v + b"\0" for k, v in os.environb.items()))
+    # Ctrl-C goes to the target; we stay alive to write what was recorded
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    rc = subprocess.call(["sudo", "-n", HELPER, workdir, str(int(stacks)), spec, "--", exe] + cmd[1:], restore_signals=True,
+                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    signal.signal(signal.SIGINT, old)
+    if not os.path.exists(os.path.join(workdir, "samples")):
+        die("recording failed")
+    return rc
+
+
+def record(argv):
+    names, period, stacks, out = [], None, False, "perf.data"
+    while argv and argv[0].startswith("-"):
+        a = argv.pop(0)
+        if a == "--":
+            break
+        if a in ("-e", "--event"):
+            names += argv.pop(0).split(",")
+        elif a in ("-c", "--count"):
+            period = int(argv.pop(0))
+        elif a == "-g":
+            stacks = True
+        elif a in ("-o", "--output"):
+            out = argv.pop(0)
+        else:
+            die("record: option %s is not supported (have: -e -c -g -o)" % a)
+    if not argv:
+        die("usage: perf record [-e EVENT[,EVENT]] [-c PERIOD] [-g] [-o FILE] [--] COMMAND")
+    if period is not None and period < 1000:
+        die("-c must be at least 1000")
+    events = assign(names or ["cycles"])
+    periods = [period or e[3] for e in events]
+    out = os.path.abspath(out)
+    with tempfile.TemporaryDirectory(prefix="macperf.", dir="/private/tmp") as work:
+        rc = run_recorder(work, events, periods, stacks, argv)
+        n = convert.convert(work, out, [(e[0], p) for e, p in zip(events, periods)], os.path.basename(argv[0]), stacks)
+    print("[ perf record: wrote %s (%d samples) ]" % (out, n))
+    return rc
+
+
+def stat(argv):
+    names = []
+    while argv and argv[0].startswith("-"):
+        a = argv.pop(0)
+        if a == "--":
+            break
+        if a in ("-e", "--event"):
+            names += argv.pop(0).split(",")
+        else:
+            die("stat: option %s is not supported (have: -e)" % a)
+    if not argv:
+        die("usage: perf stat [-e EVENT[,EVENT]] [--] COMMAND")
+    exact = {"cycles", "instructions"}
+    if "cycles" in names and set(names) - exact:
+        die("stat: count cycles alone or with instructions; sampling interrupts inflate the cycle counter")
+    if set(names) <= exact:          # kernel accounting: exact, no admin rights
+        subprocess.run(["make", "-s", "-C", SRC, "pstat"], check=True)
+        return subprocess.call([os.path.join(SRC, "pstat")] + argv)
+    events = assign(names)
+    # counting by sampling: coarse enough to keep overhead low, fine enough to be within 1 period
+    periods = [max(e[3] // 10, 1000) for e in events]
+    with tempfile.TemporaryDirectory(prefix="macperf.", dir="/private/tmp") as work:
+        t = time.time()
+        rc = run_recorder(work, events, periods, False, argv)
+        t = time.time() - t
+        counts = [0] * len(events)
+        for line in open(work + "/samples"):
+            counts[int(line.split()[0])] += 1
+    print("\n Performance counter stats for '%s' (user mode, counted in steps of one period):\n" % " ".join(argv))
+    for e, n, p in zip(events, counts, periods):
+        print("%18s      %-28s (+/- %s)" % (format(n * p, ","), e[0], format(p, ",")))
+    print("\n%18.6f seconds, including recorder setup" % t)
+    return rc
+
+
+def real_perf(sub, argv):
+    data = "perf.data"
+    for i, a in enumerate(argv):
+        if a in ("-i", "--input") and i + 1 < len(argv):
+            data = argv[i + 1]
+            del argv[i:i + 2]
+            break
+    data = os.path.abspath(data)
+    if not os.path.exists(data):
+        die("no such file: " + data)
+    if subprocess.run(["docker", "image", "inspect", "macperf-report"], capture_output=True).returncode:
+        subprocess.run(["docker", "build", "-q", "-t", "macperf-report", "-f", os.path.join(HERE, "Dockerfile"), HERE], check=True)
+    mounts = {"/Users": "/Users", "/private/tmp": "/private/tmp", os.path.dirname(data): os.path.dirname(data)}
+    cmd = ["docker", "run", "--rm", "-i"] + (["-t"] if sys.stdout.isatty() and sys.stdin.isatty() else [])
+    for src, dst in mounts.items():
+        cmd += ["-v", "%s:%s:ro" % (src, dst)]
+    cmd += ["-v", "/private/tmp:/tmp:ro", "-w", os.path.dirname(data), "macperf-report", "perf", sub, "-f", "-i", data] + argv
+    return subprocess.call(cmd)
+
+
+def install():
+    subprocess.run(["make", "-s", "-C", SRC, "rec", "images.dylib"], check=True)
+    user = getpass.getuser()
+    rule = "%s ALL=(root) NOPASSWD: /Library/macperf/rec" % user
+    q = shlex.quote
+    sh = " && ".join([
+        "install -d -o root -g wheel -m 755 /Library/macperf",
+        "install -o root -g wheel -m 755 %s /Library/macperf/rec" % q(SRC + "/rec"),
+        "install -o root -g wheel -m 755 %s /Library/macperf/images.dylib" % q(SRC + "/images.dylib"),
+        "t=$(mktemp)", "echo %s > $t" % q(rule), "/usr/sbin/visudo -cf $t",
+        "install -o root -g wheel -m 440 $t /etc/sudoers.d/macperf", "rm $t"])
+    text = ("Last password for perf: install its recorder so it never asks again. "
+            "Any program running as you will then be able to sample your own processes. Cancel to skip.")
+    esc = lambda x: x.replace("\\", "\\\\").replace('"', '\\"')
+    return subprocess.call(["osascript", "-e", 'do shell script "%s" with prompt "%s" with administrator privileges' % (esc(sh), esc(text))])
+
+
+def listing():
+    db = database()
+    print("\nList of pre-defined events:\n")
+    for k, (v, p) in ALIASES.items():
+        print("  %-28s %-30s default period %d" % (k, v, p))
+    print("\nRaw events (the kernel rejects those not on its allowlist):\n")
+    for k in sorted(db):
+        if "number" in db[k]:
+            print("  %-36s %s" % (k, db[k].get("description", "")))
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    sub = argv.pop(0) if argv else ""
+    if sub == "record":
+        return record(argv)
+    if sub == "stat":
+        return stat(argv)
+    if sub == "install":
+        return install()
+    if sub == "list":
+        return listing()
+    if sub in ("report", "annotate", "script", "evlist", "diff"):
+        return real_perf(sub, argv)
+    die("usage: perf {record|stat|list|report|annotate|script|evlist} ...")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
