@@ -1,0 +1,3 @@
+#!/bin/sh
+# keep hidden symbols visible across partial links (Apple ld localises them otherwise)
+exec /usr/bin/ld -keep_private_externs "$@"

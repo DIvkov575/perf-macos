@@ -1,0 +1,13 @@
+#!/bin/bash
+# clang minus GNU ld options that Apple's linker rejects
+args=(); skip=
+for a in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case "$a" in
+    -z) skip=1 ;;
+    -Wl,-z,*|-Wl,-z|-lrt|-Wl,--export-dynamic|-Wl,-E|-Wl,--whole-archive|-Wl,--no-whole-archive|-Wl,--start-group|-Wl,--end-group|-Xlinker) ;;
+    *) args+=("$a") ;;
+  esac
+done
+case "$0" in *cxx) exec /usr/bin/clang++ "${args[@]}" ${MACPERF_CXXFLAGS:-} ;; esac
+exec /usr/bin/clang "${args[@]}"

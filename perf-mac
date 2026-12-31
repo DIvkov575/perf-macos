@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""perf for macOS. record/stat/list run here (kperf); report/annotate/script are real Linux perf."""
+"""The macOS half of perf: record, stat and list, on top of kperf. Run by the perf binary."""
 import getpass, os, plistlib, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -65,7 +65,7 @@ def run_recorder(workdir, events, periods, stacks, cmd):
     if os.path.realpath(exe).startswith(("/usr/bin/", "/bin/", "/sbin/", "/System/")):
         die("%s is an Apple system binary; macOS will not let it be profiled" % exe)
     if not os.path.exists(HELPER):
-        die("the recorder is not installed; run: %s install" % os.path.realpath(__file__))
+        die("the recorder is not installed; run install.sh")
     with open(os.path.join(workdir, "env"), "wb") as f:
         f.write(b"".join(k + b"=" + v + b"\0" for k, v in os.environb.items()))
     # Ctrl-C goes to the target; we stay alive to write what was recorded
@@ -143,26 +143,6 @@ def stat(argv):
     return rc
 
 
-def real_perf(sub, argv):
-    data = "perf.data"
-    for i, a in enumerate(argv):
-        if a in ("-i", "--input") and i + 1 < len(argv):
-            data = argv[i + 1]
-            del argv[i:i + 2]
-            break
-    data = os.path.abspath(data)
-    if not os.path.exists(data):
-        die("no such file: " + data)
-    if subprocess.run(["docker", "image", "inspect", "macperf-report"], capture_output=True).returncode:
-        subprocess.run(["docker", "build", "-q", "-t", "macperf-report", "-f", os.path.join(HERE, "Dockerfile"), HERE], check=True)
-    mounts = {"/Users": "/Users", "/private/tmp": "/private/tmp", os.path.dirname(data): os.path.dirname(data)}
-    cmd = ["docker", "run", "--rm", "-i"] + (["-t"] if sys.stdout.isatty() and sys.stdin.isatty() else [])
-    for src, dst in mounts.items():
-        cmd += ["-v", "%s:%s:ro" % (src, dst)]
-    cmd += ["-v", "/private/tmp:/tmp:ro", "-w", os.path.dirname(data), "macperf-report", "perf", sub, "-f", "-i", data] + argv
-    return subprocess.call(cmd)
-
-
 def install():
     subprocess.run(["make", "-s", "-C", SRC, "rec", "images.dylib"], check=True)
     user = getpass.getuser()
@@ -203,9 +183,7 @@ def main():
         return install()
     if sub == "list":
         return listing()
-    if sub in ("report", "annotate", "script", "evlist", "diff"):
-        return real_perf(sub, argv)
-    die("usage: perf {record|stat|list|report|annotate|script|evlist} ...")
+    die("usage: perf-mac {record|stat|list|install}; everything else is in the perf binary")
 
 
 if __name__ == "__main__":
