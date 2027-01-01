@@ -18,8 +18,8 @@ typedef off_t off64_t;
 #define O_PATH 0
 #include <sys/syscall.h>
 /* Linux system call numbers mean nothing to XNU (it kills the process with SIGSYS) */
-static inline long linux_syscall_(long n, ...) { (void)n; errno = ENOSYS; return -1; }
-#define syscall(...) linux_syscall_(__VA_ARGS__)
+long macperf_syscall(long n, ...);      /* port/events.c */
+#define syscall(...) macperf_syscall(__VA_ARGS__)
 #define SYS_capget (-1)
 #include <sys/stat.h>
 #define stat64 stat

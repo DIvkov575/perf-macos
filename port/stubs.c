@@ -18,8 +18,6 @@
 /* normally provided by builtin-record.c and builtin-stat.c */
 static struct option no_record_options[] = { OPT_END() };
 struct option *record_options = no_record_options;
-void perf_stat__set_big_num(int set) { (void)set; }
-void perf_stat__set_no_csv_summary(int set) { (void)set; }
 void test_attr__init(void) {}
 void test_attr__open(struct perf_event_attr *attr, pid_t pid, struct perf_cpu cpu, int fd, int group_fd, unsigned long flags) {
     (void)attr; (void)pid; (void)cpu; (void)fd; (void)group_fd; (void)flags;
@@ -49,7 +47,6 @@ static int native(int argc, const char **argv) {
     return 1;
 }
 int cmd_record(int argc, const char **argv) { return native(argc, argv); }
-int cmd_stat(int argc, const char **argv) { return native(argc, argv); }
 int cmd_list(int argc, const char **argv) { return native(argc, argv); }
 int cmd_top(int argc, const char **argv) { return native(argc, argv); }
 static int no(const char **argv) {
@@ -60,3 +57,15 @@ static int no(const char **argv) {
 
 NO(cmd_ftrace) NO(cmd_kallsyms) NO(cmd_kvm) NO(cmd_inject) NO(cmd_mem)
 NO(cmd_data) NO(cmd_c2c) NO(cmd_daemon) NO(cmd_bench) NO(cmd_test) NO(cmd_probe)
+
+/* events.c runs "perf-mac assign" through this */
+char *macperf_front_end(void) {
+    static char path[2048];
+    uint32_t size = sizeof path - 16;
+    char real[2048];
+    if (_NSGetExecutablePath(path, &size) || !realpath(path, real)) return "perf-mac";
+    snprintf(path, sizeof path, "%s", real);
+    char *slash = strrchr(path, '/');
+    strcpy(slash ? slash + 1 : path, "perf-mac");
+    return path;
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The macOS half of perf: record, stat, top and list, on top of kperf. Run by the perf binary.
+"""The macOS half of perf: record, top and list, on top of kperf. Run by the perf binary.
 Option names follow Linux perf; anything not implemented is an error, never ignored."""
 import ctypes, os, plistlib, getpass, shlex, shutil, signal, subprocess, sys, tempfile, time
 
@@ -22,8 +22,7 @@ ALIASES = {
     "L1-icache-load-misses": ("L1I_CACHE_MISS_DEMAND", 1000),
     "iTLB-load-misses": ("L1I_TLB_MISS_DEMAND", 1000),
 }
-SOFTWARE = ("task-clock", "page-faults")
-KERNEL_COUNTED = SOFTWARE + ("cycles", "instructions")   # exact, from the kernel's accounting
+SOFTWARE = ("task-clock", "page-faults", "context-switches", "cpu-migrations")
 
 
 def die(msg):
@@ -190,109 +189,20 @@ def record(argv):
     return rc
 
 
-libproc = ctypes.CDLL(None)
-
-
-def exact_run(command):
-    """Run without the recorder: cycles and friends come from the kernel. No admin rights."""
-    start = time.monotonic()
-    try:
-        p = subprocess.Popen(command)
-    except OSError as e:
-        die("%s: %s" % (command[0], e.strerror))
-    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
-    os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
-    elapsed = time.monotonic() - start
-    info = (ctypes.c_uint64 * 64)()          # struct rusage_info_v4: uuid[16], then 64-bit fields
-    if libproc.proc_pid_rusage(p.pid, 4, info):
-        die("cannot read the process counters")
-    _, status, ru = os.wait4(p.pid, 0)
-    p.returncode = os.waitstatus_to_exitcode(status)
-    signal.signal(signal.SIGINT, old)
-    field = lambda i: info[2 + i]
-    return {"instructions": field(29), "cycles": field(30), "task-clock": (ru.ru_utime + ru.ru_stime) * 1e9,
-            "page-faults": ru.ru_minflt + ru.ru_majflt, "elapsed": elapsed * 1e9}, p.returncode
-
-
-def stat_once(names, o):
-    hardware = [n for n in names if base_name(n) not in KERNEL_COUNTED]
-    attached = o.get("pid") is not None or o.get("all")
-    if not hardware and not attached:
-        return exact_run(o.command)
-    if o.get("all") and set(map(base_name, names)) & set(KERNEL_COUNTED):
-        hardware = [n for n in names if base_name(n) not in SOFTWARE]
-        if set(map(base_name, names)) & set(SOFTWARE):
-            die("task-clock and page-faults are not available with -a")
-    args, _ = target_args(o, "stat")
-    chosen = assign(hardware or ["branch-misses"])
-    # sampling counts in steps of one period; coarse enough not to disturb the program
-    periods = [max(e[3], 10000 if e[3] < 1000000 else 1000000) for e in chosen]
-    args += ["-e", ",".join("%d:%d:%d" % (e[1], e[2], p) for e, p in zip(chosen, periods))]
-    with tempfile.TemporaryDirectory(prefix="macperf.", dir="/private/tmp") as work:
-        rc = run_recorder(work, args, o.command, attached)
-        counts = [0] * len(chosen)
-        for line in open(work + "/samples"):
-            counts[int(line.split()[0])] += 1
-        cycles, instructions, cpu, faults, elapsed = map(int, open(work + "/stat").read().split())
-    result = {"elapsed": elapsed, "task-clock": cpu, "page-faults": faults}
-    if not o.get("all"):
-        result.update(cycles=cycles, instructions=instructions)
-    for name, n, p in zip(hardware, counts, periods):
-        result[name] = n * p
-        result["~" + name] = p
-    return result, rc
-
-
-def stat(argv):
-    o = Options(argv, {"-a": "all", "--all-cpus": "all", "-d": "detail", "--detailed": "detail"},
-                {"-e": "event", "--event": "event", "-r": "repeat", "--repeat": "repeat", "-p": "pid", "--pid": "pid",
-                 "-C": "cpus", "--cpu": "cpus", "-x": "sep", "--field-separator": "sep", "-o": "output", "--output": "output"})
-    names = [n for v in o.all("event") for n in v.split(",")]
-    if not names:
-        names = ["task-clock", "page-faults", "cycles", "instructions"]
-        if o.get("all"):
-            names = ["cycles", "instructions"]
-        if o.get("detail"):
-            names += ["branch-misses", "L1-dcache-load-misses"]
-    if not o.command and o.get("pid") is None and not o.get("all"):
-        die("usage: perf stat [options] [-p PID | -a] [--] COMMAND")
-    runs, rc = [], 0
-    for _ in range(number(o.get("repeat", "1"), "-r")):
-        result, rc = stat_once(names, o)
-        runs.append(result)
-    mean = {k: sum(r[k] for r in runs) / len(runs) for k in runs[0]}
-
-    def spread(key):
-        if len(runs) < 2 or not mean[key]:
-            return ""
-        var = sum((r[key] - mean[key]) ** 2 for r in runs) / (len(runs) - 1)
-        return "  ( +-%5.2f%% )" % (100 * (var / len(runs)) ** 0.5 / mean[key])
-
-    out = open(o.get("output"), "w") if o.get("output") else sys.stderr
-    sep = o.get("sep")
-    if sep is None:
-        what = "process id '%s'" % o.get("pid") if o.get("pid") else "system wide" if o.get("all") else "'%s'" % " ".join(o.command)
-        print("\n Performance counter stats for %s%s:\n" % (what, " (%d runs)" % len(runs) if len(runs) > 1 else ""), file=out)
-    for n in names:
-        key, v = (n if n in mean else base_name(n)), mean.get(n, mean.get(base_name(n)))
-        if base_name(n) == "task-clock":
-            value, unit, note = "%.2f" % (v / 1e6), "msec", "%8.3f CPUs utilized" % (v / mean["elapsed"])
-        else:
-            value, unit, note = "%d" % v, "", ""
-            if base_name(n) == "instructions" and mean.get("cycles"):
-                note = "%8.2f  insn per cycle" % (v / mean["cycles"])
-            elif base_name(n) == "cycles" and mean.get("task-clock"):
-                note = "%8.3f GHz" % (v / mean["task-clock"])
-        if sep is not None:
-            print(sep.join([value, unit, n]), file=out)
-            continue
-        shown = "{:,.2f}".format(float(value)) if unit else "{:,}".format(int(value))
-        if "~" + n in mean:
-            note = note or "(sampled, +/- {:,})".format(int(mean["~" + n]))
-        print("%18s %-4s %-28s%s%s" % (shown, unit, n, "#  " + note if note else "", spread(key)), file=out)
-    if sep is None:
-        print("\n%18.9f seconds time elapsed%s\n" % (mean["elapsed"] / 1e9, spread("elapsed")), file=out)
-    return rc
+def assign_cli(argv):
+    """For perf stat (port/events.c): event names -> counter:selector list, in the order given."""
+    raw = [n for n in argv if n[0] == "r" and n not in ALIASES]
+    db = database()
+    by_number = {v["number"]: k for k, v in db.items() if "number" in v}
+    names = []
+    for n in argv:
+        if n in raw:
+            if int(n[1:], 16) not in by_number:
+                die("no CPU event number %s (see: perf list)" % n[1:])
+            n = by_number[int(n[1:], 16)]
+        names.append(n)
+    print(",".join("%d:%d" % (e[1], e[2]) for e in assign(names)))
+    return 0
 
 
 def top(argv):
@@ -345,6 +255,7 @@ def listing(argv):
     print("  %-50s [Software event]" % "cpu-clock")
     for n in SOFTWARE:
         print("  %-50s [Software event, stat only]" % n)
+    print("  %-50s [Raw CPU event number, stat only]" % "rNNN")
     for k, (v, _) in ALIASES.items():
         print("  %-50s [Hardware event: %s]" % (k, v))
     print("\nCPU events (the kernel rejects those not on its allowlist):\n")
@@ -357,12 +268,12 @@ def listing(argv):
 def main():
     argv = sys.argv[1:]
     sub = argv.pop(0) if argv else ""
-    commands = {"record": record, "stat": stat, "top": top, "list": listing}
+    commands = {"record": record, "assign": assign_cli, "top": top, "list": listing}
     if sub == "install":
         return install()
     if sub in commands:
         return commands[sub](argv)
-    die("usage: perf-mac {record|stat|top|list|install}; everything else is in the perf binary")
+    die("usage: perf-mac {record|top|list|assign|install}; everything else is in the perf binary")
 
 
 if __name__ == "__main__":
