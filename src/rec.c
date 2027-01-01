@@ -49,7 +49,7 @@ static pend pends[1024];
 static struct { uint64_t tid, ts, pc; int ev, pid, live, ustack, kernel; } cpu[256];
 static FILE *out;
 static const char *dir;
-static long nsamples, fired[8];
+static long nsamples, fired[8], wakeups;
 static int slot_ev[16];
 static mach_timebase_info_data_t tb;
 
@@ -171,7 +171,6 @@ static void clear_counters(void) {
 #include "count.h"
 
 static void sched_event(const kd_buf *e);
-static int scheduling;
 static void drain(kd_buf *buf, int *wrapped) {
     kbufinfo bi; size_t bl = sizeof bi;
     if (!kd(KERN_KDGETBUF, 0, &bi, &bl) && (bi.flags & 0x8)) (*wrapped)++;
@@ -435,7 +434,9 @@ int main(int argc, char **argv) {
         if (!kd(KERN_KDGETBUF, 0, &bi, &bl) && (bi.flags & 0x8)) wrapped++;
         size_t len = NBUF * sizeof *buf;
         CHECK(kd(KERN_KDREADTR, 0, buf, &len));
+        long before_drain = nsamples;
         for (size_t i = 0; i < len; i++) handle(&buf[i]);
+        if (nsamples > before_drain) { wakeups++; fflush(out); }       /* `perf top` reads along */
         uint64_t now = mach_absolute_time(), window = (now - tuned) * tb.numer / tb.denom;
         if (ev && hz && window > 100000000) {                    /* steer each event towards -F */
             int changed = 0;
@@ -469,9 +470,9 @@ int main(int argc, char **argv) {
     if (!setegid(gid) && !seteuid(uid)) {
         int sfd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (sfd >= 0) {
-            dprintf(sfd, "%llu %llu %llu %ld %llu\n", after.ri_cycles - before.ri_cycles, after.ri_instructions - before.ri_instructions,
+            dprintf(sfd, "%llu %llu %llu %ld %llu %ld\n", after.ri_cycles - before.ri_cycles, after.ri_instructions - before.ri_instructions,
                     (after.ri_user_time + after.ri_system_time - before.ri_user_time - before.ri_system_time) * tb.numer / tb.denom,
-                    ru.ru_minflt + ru.ru_majflt, elapsed);
+                    ru.ru_minflt + ru.ru_majflt, elapsed, wakeups);
             close(sfd);
         }
         seteuid(0); setegid(0);

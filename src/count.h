@@ -27,7 +27,7 @@ static int set_find(uint64_t tid, int add) {
 static uint64_t total[256][V_N];
 static struct { uint64_t prev[10], now[10], prev_ts, ts, tid; int have, primed; } pc[256];
 
-static int tracing;
+static int tracing, scheduling;
 /* which group the counters held, and from when to when */
 #define EPOCHS 256
 static struct { uint64_t from, to; int group; } epochs[EPOCHS];
@@ -54,13 +54,29 @@ static int foreign(int pid) {
     seen[h].pid = pid; seen[h].batch = batch;
     return seen[h].bad = alive && !owned_by_user(pid);
 }
+#define VFS_LOOKUP 0x03010090u
+#define EXEC_NAME  0x07010008u          /* the kernel's own record of a launched program's name */
+static unsigned long long thread_id(uint64_t tid);     /* reports the thread's process name once */
 static void count_event(const kd_buf *e) {
     unsigned c = e->cpuid & 255, id = e->debugid & ~3u, fn = e->debugid & 3;
     if (tracing && (id & 0xffff0000u) == 0x040c0000u) {      /* BSD system call of a followed thread */
         int h = set_find(e->tid, 0);
         if (h >= 0 && fn && !foreign(set[h].pid))
+            thread_id(e->tid),
             printf("%c %llu %llu %d %u %llu %llu %llu %llu\n", fn == 1 ? 'E' : 'X', e->ts * tb.numer / tb.denom, e->tid,
                    set[h].pid, (id & 0xffff) >> 2, e->a1, e->a2, e->a3, e->a4);
+        return;
+    }
+    if (tracing && id == VFS_LOOKUP) {          /* the path a followed thread's lookup was given, in pieces */
+        int h = set_find(e->tid, 0);
+        if (h >= 0 && !foreign(set[h].pid))
+            printf("P %llu %u %llu %llu %llu %llu\n", e->tid, fn, e->a1, e->a2, e->a3, e->a4);
+        return;
+    }
+    if (tracing && !scheduling && id == EXEC_NAME) {
+        int h = set_find(e->tid, 0);
+        if (h >= 0 && !foreign(set[h].pid))
+            printf("C %llu %llu %llu %llu %llu\n", e->tid, e->a1, e->a2, e->a3, e->a4);
         return;
     }
     if (id == ID(6, 3)) {                       /* the CPU's counters, in three records */
@@ -85,6 +101,7 @@ static void count_event(const kd_buf *e) {
         if (set_find(e->tid, 0) >= 0 || (target_pid && (int)e->a2 == target_pid)) {
             int h = set_find(e->a1, 1);
             if (h >= 0) set[h].pid = (int)e->a2;
+            if (tracing) printf("F %llu %llu\n", e->tid, e->a1);    /* a new thread starts with its creator's name */
         }
     } else if (id == SW_HANDOFF || id == SW_SCHED) {
         if (e->a2 == e->tid) return;

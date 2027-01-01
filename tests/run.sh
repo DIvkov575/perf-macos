@@ -128,6 +128,23 @@ report i.data > out; check "Ctrl-C keeps the data" has 'spin' out
 check "refuses a root process (-p 1)" sh -c '! perf record -p 1 -o x.data -- sleep 1'
 mkdir w; ln -s w link
 check "helper refuses a linked work dir" sh -c '! sudo -n /Library/macperf/rec "$1" -F 100 -- /usr/bin/true' sh "$t/link"
+printf 'hello\n' > readme.txt
+perf trace -o out cat "$t/readme.txt" >/dev/null 2>&1
+check "trace: perf's line layout and real file paths" has '^ +[0-9]+\.[0-9]{3} \( *[0-9]+\.[0-9]{3} ms\): cat/[0-9]+ (open|openat)\(.*path: ".*readme\.txt".*\) += [0-9]+' out
+perf trace -o out sh -c 'ls /nonexistent' >/dev/null 2>&1; check "trace: errors as perf prints them" has '= -1 ENOENT \(No such file or directory\)' out
+check "trace: every system call has a name" sh -c '! grep -q "syscall_[0-9]" out'
+perf trace -s -- ./app > out 2>&1; check "trace -s: perf's summary layout" has '^   syscall            calls  errors  total       min       avg       max       stddev$' out
+perf list > out 2>&1
+check "list: perf's layout" has '^  cpu-cycles OR cycles +\[Hardware event\]$' out
+r=$(awk '/^cpu:$/ {f=1} f && /^  r[0-9a-f]+$/ {print $1; exit}' out)
+check "list: listed raw events work in stat" perf stat -e "$r" ./work
+./spin & sp=$!; sleep 0.3
+perf top -a --stdio -n 2 -d 1 > out 2>&1; check "top: perf's header" has '^   PerfTop: +[0-9]+ irqs/sec  kernel: ?[0-9]+\.[0-9]%  exact:  0\.0% lost: 0/0 drop: 0/0 \[4000Hz cpu-clock\],  \(all, [0-9]+ CPUs\)$' out
+check "top: sees the busy program" has '\[\.\] main' out
+check "top: full screen, q quits and nothing is left running" python3 "$here/toptui.py" $sp
+kill $sp
+perf record -o w.data -- ./app > out 2>&1; check "record: perf's messages" has '^\[ perf record: Woken up [1-9][0-9]* times to write data \]$' out
+
 check "unsupported option is an error" sh -c '! perf record -W -- ./app'
 check "unsupported modifier is an error" sh -c '! perf record -e cycles:k -- ./app'
 exit $fail

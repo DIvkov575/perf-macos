@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The macOS half of perf: record, top and list, on top of kperf. Run by the perf binary.
 Option names follow Linux perf; anything not implemented is an error, never ignored."""
-import errno, getpass, os, plistlib, re, select, shlex, shutil, signal, subprocess, sys, tempfile, time
+import curses, errno, getpass, os, plistlib, re, select, shlex, shutil, signal, struct, subprocess, sys, tempfile, textwrap, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SRC = os.path.join(HERE, "src")
@@ -193,8 +193,10 @@ def record(argv):
     with tempfile.TemporaryDirectory(prefix="macperf.", dir="/private/tmp") as work:
         rc = run_recorder(work, args, o.command, attached)
         comm = os.path.basename(o.command[0]) if o.command else "?"
+        wakeups = int(open(os.path.join(work, "stat")).read().split()[5])
         n = convert.convert(work, out, events, comm, graph)
     if not o.get("quiet"):
+        print("[ perf record: Woken up %d times to write data ]" % wakeups, file=sys.stderr)
         print("[ perf record: Captured and wrote %.3f MB %s (%d samples) ]"
               % (os.path.getsize(out) / 1e6, os.path.basename(out), n), file=sys.stderr)
     return rc
@@ -232,37 +234,165 @@ def assign_cli(argv):
 
 
 def top(argv):
-    o = Options(argv, {"-g": "graph"}, {"-d": "delay", "--delay": "delay", "-p": "pid", "--pid": "pid", "-F": "freq",
-                                        "--freq": "freq", "-n": "iterations"})
+    """The screen of Linux's `perf top`, fed by one recorder that never stops sampling."""
+    o = Options(argv, {"-a": "all", "--all-cpus": "all", "-g": "graph", "-z": "zero", "--zero": "zero", "--stdio": "stdio"},
+                {"-d": "delay", "--delay": "delay", "-p": "pid", "--pid": "pid", "-F": "freq", "--freq": "freq",
+                 "-n": "iterations"})
     if o.command:
         die("top takes no command")
+    if not os.path.exists(HELPER):
+        die("the recorder is not installed; run install.sh")
     delay = number(o.get("delay", "2"), "-d")
     left = number(o.get("iterations", "1000000000"), "-n")
-    target = ["-p", o.get("pid")] if o.get("pid") else ["-a"]
-    perf = os.path.join(HERE, "perf")
-    with tempfile.TemporaryDirectory(prefix="macperf.top.", dir="/private/tmp") as tmp:
-        data = tmp + "/top.data"
+    hz = number(o.get("freq", "4000"), "frequency")
+    pid = o.get("pid")
+    target = ["-p", str(number(pid, "pid"))] if pid else ["-a"]
+    graph = o.get("graph", False)
+    screen = sys.stdout.isatty() and not o.get("stdio")
+    with tempfile.TemporaryDirectory(prefix="macperf.top.", dir="/private/tmp") as work:
+        recorder = subprocess.Popen(["sudo", "-n", HELPER, work, "-F", str(hz)] + target + (["-g"] if graph else []),
+                                    start_new_session=True, stdin=subprocess.DEVNULL)
+        view, windows, pending, offset = TopView(screen), [], "", 0
         try:
-            while left:
+            while left and recorder.poll() is None:
+                view.wait(delay)
+                if view.quit:
+                    break
+                if os.path.exists(work + "/samples"):
+                    with open(work + "/samples") as f:
+                        f.seek(offset)
+                        text = pending + f.read()
+                        offset = f.tell()
+                else:
+                    text = pending
+                cut = text.rfind("\n") + 1
+                new, pending = text[:cut], text[cut:]
+                windows = [new] + ([] if o.get("zero") else windows[:23])
+                view.show(top_report(work, windows, hz, graph), new, hz, delay, pid)
                 left -= 1
-                record(["-q", "-F", o.get("freq", "1000"), "-o", data] + target + (["-g"] if o.get("graph") else []) + ["--", "sleep", str(delay)])
-                text = subprocess.run([perf, "report", "-i", data, "--stdio", "--sort", "comm,dso,sym"]
-                                      + ([] if o.get("graph") else ["--no-children"]), capture_output=True, text=True).stdout
-                rows, width = shutil.get_terminal_size((120, 40))[::-1]
-                lines = [l.rstrip()[:width] for l in text.splitlines() if l.strip() not in ("", "#") and not l.startswith("# To display")]
-                if sys.stdout.isatty():
-                    print("\033[H\033[2J", end="")
-                print("perf top (your processes, %ds windows, Ctrl-C to quit)" % delay)
-                print("\n".join(lines[:rows - 3]), flush=True)
         except KeyboardInterrupt:
             pass
+        finally:
+            view.close()
+            if recorder.poll() is None:
+                recorder.send_signal(signal.SIGTERM)       # sudo does not pass SIGINT on here
+            recorder.wait()
     return 0
 
 
-def syscall_names():
-    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
-    found = re.findall(r"#define\s+SYS_(\w+)\s+(\d+)", open(sdk + "/usr/include/sys/syscall.h").read())
-    return {int(n): name for name, n in found}
+def top_report(work, windows, hz, graph):
+    """perf report's rows for the samples so far. Older windows weigh less by 7/8 per refresh,
+    which is what `perf top` does unless -z is given."""
+    with tempfile.TemporaryDirectory(prefix="macperf.", dir="/private/tmp") as tmp:
+        for name in os.listdir(work):
+            if name.startswith(("maps.", "comm.")):
+                os.symlink(os.path.join(work, name), os.path.join(tmp, name))
+        with open(tmp + "/samples", "w") as f:
+            for age in range(len(windows) - 1, -1, -1):
+                f.write("P 0 %d\n" % (10 ** 9 // hz * 7 ** age // 8 ** age) + windows[age])
+        convert.convert(tmp, tmp + "/top.data", [("cpu-clock", 10 ** 9 // hz, 1, 0)], "?", graph)
+        command = [os.path.join(HERE, "perf"), "report", "-i", tmp + "/top.data", "--stdio", "--sort", "dso,sym"]
+        return subprocess.run(command + ([] if graph else ["--no-children"]), capture_output=True, text=True).stdout
+
+
+class TopView:
+    """`perf top`'s full screen: arrows move, q quits. Without a terminal, its --stdio form."""
+
+    def __init__(self, screen):
+        self.screen, self.quit, self.selected, self.scroll = None, False, 0, 0
+        self.header, self.rows = "", []
+        if screen:
+            self.screen = curses.initscr()
+            curses.noecho()
+            curses.cbreak()
+            curses.curs_set(0)
+            self.screen.keypad(True)
+            curses.start_color()
+            curses.use_default_colors()
+            for i, colour in enumerate((curses.COLOR_RED, curses.COLOR_GREEN), 1):
+                curses.init_pair(i, colour, -1)
+            curses.init_pair(3, curses.COLOR_WHITE, curses.COLOR_BLUE)
+
+    def close(self):
+        if self.screen:
+            curses.endwin()
+
+    def wait(self, seconds):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until and not self.quit:
+            if not self.screen:
+                time.sleep(0.05)
+                continue
+            self.screen.timeout(50)
+            key = self.screen.getch()
+            if key in (ord("q"), 27):
+                self.quit = True
+            elif key in (curses.KEY_DOWN, ord("j")):
+                self.selected += 1
+            elif key in (curses.KEY_UP, ord("k")):
+                self.selected -= 1
+            elif key == curses.KEY_NPAGE:
+                self.selected += curses.LINES - 3
+            elif key == curses.KEY_PPAGE:
+                self.selected -= curses.LINES - 3
+            if key != -1:
+                self.draw()
+
+    def show(self, report, new, hz, delay, pid):
+        samples = [l for l in new.splitlines() if l and l[0] != "P"]
+        kernel = sum(int(l.split()[0]) >= 16 for l in samples)
+        lines = [l.rstrip() for l in report.splitlines()]
+        self.rows = [l for l in lines if re.match(r" *[\d.]+%", l) or (l.strip() and l.startswith("  ") and "--" in l)]
+        total = re.search(r"# Samples: (\S+) ", report)
+        count = re.search(r"Event count \(approx\.\): (\d+)", report)
+        if self.screen:
+            self.header = ("Samples: %s of event 'cpu-clock', %d Hz, Event count (approx.): %s lost: 0/0 drop: 0/0"
+                           % (total.group(1) if total else 0, hz, count.group(1) if count else 0))
+            self.draw()
+            return
+        who = " (target_pid: %s" % pid if pid else " (all"
+        cpus = os.cpu_count()
+        print("\n   PerfTop:%8.0f irqs/sec  kernel:%4.1f%%  exact:  0.0%% lost: 0/0 drop: 0/0 [%dHz cpu-clock], %s, %d CPU%s)"
+              % (len(samples) / delay, 100.0 * kernel / len(samples) if samples else 0, hz, who, cpus, "s" if cpus > 1 else ""))
+        print("-" * 79 + "\n")
+        print("\n".join(self.rows[:shutil.get_terminal_size((120, 40)).lines - 6]), flush=True)
+
+    def draw(self):
+        height, width = self.screen.getmaxyx()
+        body = max(height - 3, 1)
+        self.selected = max(0, min(self.selected, len(self.rows) - 1))
+        self.scroll = min(max(self.scroll, self.selected - body + 1), self.selected)
+        self.screen.erase()
+
+        def put(y, text, style=0):
+            try:
+                self.screen.addstr(y, 0, text[:width - 1].ljust(width - 1), style)
+            except curses.error:
+                pass
+
+        put(0, self.header, curses.A_REVERSE)
+        put(1, "Overhead  Shared Object           Symbol", curses.A_BOLD)
+        for y, row in enumerate(self.rows[self.scroll:self.scroll + body]):
+            share = re.match(r" *([\d.]+)%", row)
+            value = float(share.group(1)) if share else 0
+            style = curses.color_pair(1 if value >= 5 else 2 if value >= 0.5 else 0)
+            if y + self.scroll == self.selected:
+                style = curses.color_pair(3)
+            put(y + 2, row.strip() if share else row, style)
+        put(height - 1, "For a higher level overview, try: perf top --sort comm,dso", curses.A_REVERSE)
+        self.screen.refresh()
+
+
+def syscall_table():
+    """number -> (name, [argument names]), from XNU's own list (port/syscalls.tbl)."""
+    table = {}
+    for line in open(os.path.join(HERE, "syscalls.tbl")):
+        number_, name, *args = line.split()
+        table[int(number_)] = (name, args)
+    return table
+
+
+VFS_ARGS = ("path", "from", "to", "fname")          # arguments the kernel logs as a looked-up path
 
 
 def trace(argv):
@@ -273,10 +403,11 @@ def trace(argv):
         die("usage: perf trace [-s] [-p PID] [-e NAMES] [-o FILE] [--] COMMAND")
     if not os.path.exists(HELPER):
         die("the recorder is not installed; run install.sh")
-    names = syscall_names()
+    table = syscall_table()
+    known = set(name for name, _ in table.values())
     only = set(n for v in o.all("event") for n in v.split(",") if n)
-    if only - set(names.values()):
-        die("unknown system call: " + ", ".join(sorted(only - set(names.values()))))
+    if only - known:
+        die("unknown system call: " + ", ".join(sorted(only - known)))
     child, gate = None, None
     if o.command:
         program = shutil.which(o.command[0])
@@ -303,39 +434,95 @@ def trace(argv):
     else:
         signal.signal(signal.SIGINT, lambda *_: stop.append(1))
     out = open(o.get("output"), "w") if o.get("output") else sys.stderr
-    entered, stats, first, status, buffered = {}, {}, [None], [0], [b""]
+    colour = out.isatty()
+    entered, stats, comms, paths, first, status, buffered = {}, {}, {}, {}, [None], [0], [b""]
+
+    def duration(ms):
+        if ms is None:
+            return "(         ): "
+        text = "%6.3f ms" % ms
+        if colour and ms >= 0.01:
+            text = "\033[%dm%s\033[m" % (31 if ms >= 1 else 33, text)
+        return "(%s): " % text
+
+    def arguments(names_, values, path):
+        shown = []
+        for i, arg in enumerate(names_[:4]):                  # the kernel logs four arguments
+            if arg in VFS_ARGS and path:
+                shown.append('%s: "%s"' % (arg, path.pop(0)))
+            elif values[i]:                                   # like perf, leave out zeros
+                v = values[i] - (1 << 64) if values[i] >> 63 else values[i]
+                if 0 <= v < 1 << 32 or v < 0:
+                    shown.append("%s: %d" % (arg, v) if abs(v) < 1 << 16 else "%s: 0x%x" % (arg, v & 0xffffffff))
+                else:
+                    shown.append("%s: 0x%x" % (arg, v))
+        if len(names_) > 4:
+            shown.append("...")                               # the rest were not logged
+        return ", ".join(shown)
 
     def handle(line):
         p = line.split()
-        if p and p[0] == b"W":
+        if not p:
+            return
+        if p[0] == b"W":
             if int(p[1]):
-                print("perf: WARNING: trace buffer wrapped, events were lost", file=sys.stderr)
+                print("LOST events: the trace buffer wrapped!", file=sys.stderr)
+            return
+        if p[0] == b"N":
+            comms[int(p[1])] = line.split(b" ", 3)[3].decode(errors="replace")
+            return
+        if p[0] == b"C":                                      # the program a thread just became
+            name = struct.pack("<4Q", *(int(x) for x in p[2:6])).split(b"\0")[0]
+            comms[int(p[1])] = name.decode(errors="replace")
+            return
+        if p[0] == b"F":
+            if int(p[1]) in comms:
+                comms.setdefault(int(p[2]), comms[int(p[1])])
+            return
+        if p[0] == b"P":                                      # a piece of a looked-up path
+            tid, flags = int(p[1]), int(p[2])
+            words = [int(x) for x in p[3:7]]
+            if flags & 1:
+                paths.setdefault(tid, []).append(b"")
+                words = words[1:]                             # the first word names the vnode
+            if tid in paths and paths[tid]:
+                paths[tid][-1] += struct.pack("<%dQ" % len(words), *words)
             return
         kind, ts, tid, owner, code = p[0], int(p[1]), int(p[2]), int(p[3]), int(p[4])
         a = [int(x) for x in p[5:9]]
-        name = names.get(code, "syscall_%d" % code)
+        name, names_ = table.get(code, ("syscall_%d" % code, ["arg0", "arg1", "arg2", "arg3"]))
         if child and first[0] is None and name != "execve":
+            paths.pop(tid, None)
             return                                  # our own wait for the tracer to be ready
         first[0] = ts if first[0] is None else first[0]
         if kind == b"E":
             entered[tid] = (ts, code, a)
+            paths[tid] = []
             if name != "exit":
                 return
         start = entered.pop(tid, None)
+        found = [x.split(b"\0")[0].decode(errors="replace") for x in paths.pop(tid, [])]
         if only and name not in only:
             return
-        dur = (ts - start[0]) / 1e6 if start and start[1] == code else None
+        dur = (ts - start[0]) / 1e6 if start and start[1] == code and kind == b"X" else None
         err = a[0] if kind == b"X" else 0
-        s = stats.setdefault((owner, name), [0, 0, []])
+        s = stats.setdefault((tid, owner), {}).setdefault(name, [0, 0, []])
         s[0] += 1
         s[1] += bool(err)
         if dur is not None:
             s[2].append(dur)
         if not o.get("summary"):
-            args = ", ".join("0x%x" % v if v > 9 else str(v) for v in start[2][:3]) if start else ""
-            result = "" if kind == b"E" else " = -1 (%s)" % errno.errorcode.get(err, err) if err else " = %d" % a[1]
-            print("%10.3f (%7s ms): %d/%d %s(%s)%s" % ((ts - first[0]) / 1e6, "?" if dur is None else "%.3f" % dur,
-                                                     owner, tid, name, args, result), file=out)
+            text = "%s(%s)" % (name, arguments(names_, start[2], found) if start else "")
+            if kind == b"E":
+                result = "= ?"
+            elif err:
+                result = "= -1 %s (%s)" % (errno.errorcode.get(err, err), os.strerror(err))
+            else:
+                result = "= 0x%x" % a[1] if name == "mmap" else "= %d" % (a[1] - (1 << 64) if a[1] >> 63 else a[1])
+            head = "%10.3f %s%s/%d " % ((start[0] if start else ts) / 1e6 - first[0] / 1e6, duration(dur),
+                                         comms.get(tid, "?")[:14], tid)
+            width = len(re.sub(r"\033\[[\d;]*m", "", head))
+            print(head + text.ljust(max(70 - width, 0)) + " " + result, file=out)
 
     finished = False
     while True:
@@ -360,16 +547,27 @@ def trace(argv):
     helper.wait()
     signal.signal(signal.SIGINT, old)
     if o.get("summary"):
-        for owner in sorted({k[0] for k in stats}):
-            rows = sorted(((n, s) for (p, n), s in stats.items() if p == owner), key=lambda r: -sum(r[1][2]))
-            print("\n process %d, %d events\n" % (owner, sum(s[0] for _, s in rows)), file=out)
-            print("   %-20s %8s %7s %11s %9s %9s %9s" % ("syscall", "calls", "errors", "total", "min", "avg", "max"), file=out)
-            print("   %-20s %8s %7s %11s %9s %9s %9s" % ("", "", "", "(msec)", "(msec)", "(msec)", "(msec)"), file=out)
-            for n, (calls, errors, d) in rows:
-                d = d or [0.0]
-                print("   %-20s %8d %7d %11.3f %9.3f %9.3f %9.3f"
-                      % (n, calls, errors, sum(d), min(d), sum(d) / len(d), max(d)), file=out)
+        print_summary(out, stats, comms)
     return status[0]
+
+
+def print_summary(out, stats, comms):
+    """`perf trace -s`, column for column."""
+    print("\n Summary of events:\n", file=out)
+    events = sum(s[0] for rows in stats.values() for s in rows.values())
+    for (tid, _), rows in sorted(stats.items(), key=lambda item: sum(s[0] for s in item[1].values())):
+        count = sum(s[0] for s in rows.values())
+        print(" %s (%d), %d events, %.1f%%" % (comms.get(tid, "?"), tid, count, 100.0 * count / events), file=out)
+        print("\n   syscall            calls  errors  total       min       avg       max       stddev", file=out)
+        print("                                     (msec)    (msec)    (msec)    (msec)        (%)", file=out)
+        print("   --------------- --------  ------ -------- --------- --------- ---------     ------", file=out)
+        for name, (calls, errors, d) in sorted(rows.items(), key=lambda r: -sum(r[1][2])):
+            d = d or [0.0]
+            mean = sum(d) / len(d)
+            error = (sum((x - mean) ** 2 for x in d) / (len(d) - 1) / len(d)) ** 0.5 if len(d) > 1 else 0.0
+            print("   %-15s %8d %6d %9.3f %9.3f %9.3f %9.3f %9.2f%%"
+                  % (name, calls, errors, sum(d), min(d), mean, max(d), 100 * error / mean if mean else 0), file=out)
+        print("\n", file=out)
 
 
 def sched(argv):
@@ -444,18 +642,28 @@ def install():
 
 
 def listing(argv):
+    """`perf list`'s layout. Every name shown is one that record or stat accepts."""
+    if argv:
+        die("perf list takes no arguments here")
     db = database()
-    print("\nList of pre-defined events (to be used in -e):\n")
-    print("  %-50s [Software event]" % "cpu-clock")
-    for n in SOFTWARE:
-        print("  %-50s [Software event, stat only]" % n)
-    print("  %-50s [Raw CPU event number, stat only]" % "rNNN")
-    for k, (v, _) in ALIASES.items():
-        print("  %-50s [Hardware event: %s]" % (k, v))
-    print("\nCPU events (the kernel rejects those not on its allowlist):\n")
-    for k in sorted(db):
-        if "number" in db[k]:
-            print("  %-36s %s" % (k, db[k].get("description", "")))
+    print("\nList of pre-defined events (to be used in -e or -M):\n")
+    groups = (("Hardware event", ["branch-instructions OR branches", "branch-misses", "cache-misses",
+                                  "cpu-cycles OR cycles", "instructions"]),
+              ("Software event", ["context-switches OR cs", "cpu-clock", "cpu-migrations OR migrations",
+                                  "page-faults OR faults", "task-clock"]),
+              ("Hardware cache event", ["L1-dcache-load-misses", "L1-dcache-store-misses", "L1-icache-load-misses",
+                                        "dTLB-load-misses", "iTLB-load-misses"]),
+              ("Raw hardware event descriptor", ["rNNN"]))
+    for kind, names in groups:
+        for name in names:
+            print("%-52s [%s]" % ("  " + name, kind))
+    print("\ncpu:")
+    width = shutil.get_terminal_size((100, 40)).columns
+    for name in sorted(db):
+        if "number" in db[name]:
+            print("  r%x" % db[name]["number"])
+            text = "%s. %s" % (name, db[name].get("description", ""))
+            print(textwrap.fill("[%s]" % text, width, initial_indent=" " * 7, subsequent_indent=" " * 8))
     return 0
 
 

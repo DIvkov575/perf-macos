@@ -1,0 +1,455 @@
+1 exit rval
+2 fork
+3 read fd cbuf nbyte
+4 write fd cbuf nbyte
+5 open path flags mode
+6 close fd
+7 wait4 pid status options rusage
+9 link path link
+10 unlink path
+12 chdir path
+13 fchdir fd
+14 mknod path mode dev
+15 chmod path mode
+16 chown path uid gid
+18 getfsstat buf bufsize flags
+20 getpid
+23 setuid uid
+24 getuid
+25 geteuid
+26 ptrace req pid addr data
+27 recvmsg s msg flags
+28 sendmsg s msg flags
+29 recvfrom s buf len flags from fromlenaddr
+30 accept s name anamelen
+31 getpeername fdes asa alen
+32 getsockname fdes asa alen
+33 access path flags
+34 chflags path flags
+35 fchflags fd flags
+36 sync
+37 kill pid signum posix
+38 crossarch_trap name
+39 getppid
+41 dup fd
+42 pipe
+43 getegid
+46 sigaction signum nsa osa
+47 getgid
+48 sigprocmask how mask omask
+49 getlogin namebuf namelen
+50 setlogin namebuf
+51 acct path
+52 sigpending osv
+53 sigaltstack nss oss
+54 ioctl fd com data
+55 reboot opt msg
+56 revoke path
+57 symlink path link
+58 readlink path buf count
+59 execve fname argp envp
+60 umask newmask
+61 chroot path
+65 msync addr len flags
+66 vfork
+67 oslog_coproc_reg uuid file_path file_path_len
+68 oslog_coproc buff buff_len type uuid timestamp offset stream_log
+73 munmap addr len
+74 mprotect addr len prot
+75 madvise addr len behav
+78 mincore addr len vec
+79 getgroups gidsetsize gidset
+80 setgroups gidsetsize gidset
+81 getpgrp
+82 setpgid pid pgid
+83 setitimer which itv oitv
+85 swapon
+86 getitimer which itv
+89 getdtablesize
+90 dup2 from to
+92 fcntl fd cmd arg
+93 select nd in ou ex tv
+95 fsync fd
+96 setpriority which who prio
+97 socket domain type protocol
+98 connect s name namelen
+100 getpriority which who
+104 bind s name namelen
+105 setsockopt s level name val valsize
+106 listen s backlog
+111 sigsuspend mask
+116 gettimeofday tp tzp mach_absolute_time
+117 getrusage who rusage
+118 getsockopt s level name val avalsize
+120 readv fd iovp iovcnt
+121 writev fd iovp iovcnt
+122 settimeofday tv tzp
+123 fchown fd uid gid
+124 fchmod fd mode
+126 setreuid ruid euid
+127 setregid rgid egid
+128 rename from to
+131 flock fd how
+132 mkfifo path mode
+133 sendto s buf len flags to tolen
+134 shutdown s how
+135 socketpair domain type protocol rsv
+136 mkdir path mode
+137 rmdir path
+138 utimes path tptr
+139 futimes fd tptr
+140 adjtime delta olddelta
+142 gethostuuid uuid_buf timeoutp
+147 setsid
+151 getpgid pid
+152 setprivexec flag
+153 pread fd buf nbyte offset
+154 pwrite fd buf nbyte offset
+155 nfssvc flag argp
+157 statfs path buf
+158 fstatfs fd buf
+159 unmount path flags
+161 getfh fname fhp
+164 funmount fd flags
+165 quotactl path cmd uid arg
+167 mount type path flags data
+169 csops pid ops useraddr usersize
+170 csops_audittoken pid ops useraddr usersize uaudittoken
+173 waitid idtype id infop options
+177 kdebug_typefilter addr size
+178 kdebug_trace_string debugid str_id str
+179 kdebug_trace64 code arg1 arg2 arg3 arg4
+180 kdebug_trace code arg1 arg2 arg3 arg4
+181 setgid gid
+182 setegid egid
+183 seteuid euid
+184 sigreturn uctx infostyle token
+185 panic_with_data uuid addr len flags msg
+186 thread_selfcounts kind buf size
+187 fdatasync fd
+188 stat path ub
+189 fstat fd ub
+190 lstat path ub
+191 pathconf path name
+192 fpathconf fd name
+194 getrlimit which rlp
+195 setrlimit which rlp
+196 getdirentries fd buf count basep
+197 mmap addr len prot flags fd pos
+199 lseek fd offset whence
+200 truncate path length
+201 ftruncate fd length
+202 sysctl name namelen old oldlenp new newlen
+203 mlock addr len
+204 munlock addr len
+205 undelete path
+216 open_dprotected_np path flags class dpflags mode
+217 fsgetpath_ext buf bufsize fsid objid options
+218 openat_dprotected_np fd path flags class dpflags mode authfd
+220 getattrlist path alist attributeBuffer bufferSize options
+221 setattrlist path alist attributeBuffer bufferSize options
+222 getdirentriesattr fd alist buffer buffersize count basep newstate options
+223 exchangedata path1 path2 options
+225 searchfs path searchblock nummatches scriptcode options state
+226 delete path
+227 copyfile from to mode flags
+228 fgetattrlist fd alist attributeBuffer bufferSize options
+229 fsetattrlist fd alist attributeBuffer bufferSize options
+230 poll fds nfds timeout
+234 getxattr path attrname value size position options
+235 fgetxattr fd attrname value size position options
+236 setxattr path attrname value size position options
+237 fsetxattr fd attrname value size position options
+238 removexattr path attrname options
+239 fremovexattr fd attrname options
+240 listxattr path namebuf bufsize options
+241 flistxattr fd namebuf bufsize options
+242 fsctl path cmd data options
+243 initgroups gidsetsize gidset gmuid
+244 posix_spawn pid path adesc argv envp
+245 ffsctl fd cmd data options
+248 fhopen u_fhp flags
+250 minherit addr len inherit
+251 semsys which a2 a3 a4 a5
+252 msgsys which a2 a3 a4 a5
+253 shmsys which a2 a3 a4
+254 semctl semid semnum cmd arg
+255 semget key nsems semflg
+256 semop semid sops nsops
+258 msgctl msqid cmd buf
+259 msgget key msgflg
+260 msgsnd msqid msgp msgsz msgflg
+261 msgrcv msqid msgp msgsz msgtyp msgflg
+262 shmat shmid shmaddr shmflg
+263 shmctl shmid cmd buf
+264 shmdt shmaddr
+265 shmget key size shmflg
+266 shm_open name oflag mode
+267 shm_unlink name
+268 sem_open name oflag mode value
+269 sem_close sem
+270 sem_unlink name
+271 sem_wait sem
+272 sem_trywait sem
+273 sem_post sem
+274 sysctlbyname name namelen old oldlenp new newlen
+277 open_extended path flags uid gid mode xsecurity
+278 umask_extended newmask xsecurity
+279 stat_extended path ub xsecurity xsecurity_size
+280 lstat_extended path ub xsecurity xsecurity_size
+281 fstat_extended fd ub xsecurity xsecurity_size
+282 chmod_extended path uid gid mode xsecurity
+283 fchmod_extended fd uid gid mode xsecurity
+284 access_extended entries size results uid
+285 settid uid gid
+286 gettid uidp gidp
+287 setsgroups setlen guidset
+288 getsgroups setlen guidset
+289 setwgroups setlen guidset
+290 getwgroups setlen guidset
+291 mkfifo_extended path uid gid mode xsecurity
+292 mkdir_extended path uid gid mode xsecurity
+293 identitysvc opcode message
+294 shared_region_check_np start_address
+296 vm_pressure_monitor wait_for_pressure nsecs_monitored pages_reclaimed
+297 psynch_rw_longrdlock rwlock lgenval ugenval rw_wc flags
+298 psynch_rw_yieldwrlock rwlock lgenval ugenval rw_wc flags
+299 psynch_rw_downgrade rwlock lgenval ugenval rw_wc flags
+300 psynch_rw_upgrade rwlock lgenval ugenval rw_wc flags
+301 psynch_mutexwait mutex mgen ugen tid flags
+302 psynch_mutexdrop mutex mgen ugen tid flags
+303 psynch_cvbroad cv cvlsgen cvudgen flags mutex mugen tid
+304 psynch_cvsignal cv cvlsgen cvugen thread_port mutex mugen tid flags
+305 psynch_cvwait cv cvlsgen cvugen mutex mugen flags sec nsec
+306 psynch_rw_rdlock rwlock lgenval ugenval rw_wc flags
+307 psynch_rw_wrlock rwlock lgenval ugenval rw_wc flags
+308 psynch_rw_unlock rwlock lgenval ugenval rw_wc flags
+309 psynch_rw_unlock2 rwlock lgenval ugenval rw_wc flags
+310 getsid pid
+311 settid_with_pid pid assume
+312 psynch_cvclrprepost cv cvgen cvugen cvsgen prepocnt preposeq flags
+313 aio_fsync op aiocbp
+314 aio_return aiocbp
+315 aio_suspend aiocblist nent timeoutp
+316 aio_cancel fd aiocbp
+317 aio_error aiocbp
+318 aio_read aiocbp
+319 aio_write aiocbp
+320 lio_listio mode aiocblist nent sigp
+322 iopolicysys cmd arg
+323 process_policy scope action policy policy_subtype attrp target_pid target_threadid
+324 mlockall how
+325 munlockall how
+327 issetugid
+328 __pthread_kill thread_port sig
+329 __pthread_sigmask how set oset
+330 __sigwait set sig
+331 __disable_threadsignal value
+332 __pthread_markcancel thread_port
+333 __pthread_canceled action
+334 __semwait_signal cond_sem mutex_sem timeout relative tv_sec tv_nsec
+336 proc_info callnum pid flavor arg buffer buffersize
+337 sendfile fd s offset nbytes hdtr flags
+338 stat64 path ub
+339 fstat64 fd ub
+340 lstat64 path ub
+341 stat64_extended path ub xsecurity xsecurity_size
+342 lstat64_extended path ub xsecurity xsecurity_size
+343 fstat64_extended fd ub xsecurity xsecurity_size
+344 getdirentries64 fd buf bufsize position
+345 statfs64 path buf
+346 fstatfs64 fd buf
+347 getfsstat64 buf bufsize flags
+348 __pthread_chdir path
+349 __pthread_fchdir fd
+350 audit record length
+351 auditon cmd data length
+353 getauid auid
+354 setauid auid
+357 getaudit_addr auditinfo_addr length
+358 setaudit_addr auditinfo_addr length
+359 auditctl path
+360 bsdthread_create func func_arg stack pthread flags
+361 bsdthread_terminate stackaddr freesize port sema_or_ulock
+362 kqueue
+363 kevent fd changelist nchanges eventlist nevents timeout
+364 lchown path owner group
+366 bsdthread_register threadstart wqthread flags stack_addr_hint targetconc_ptr dispatchqueue_offset tsd_offset
+367 workq_open
+368 workq_kernreturn options item affinity prio
+369 kevent64 fd changelist nchanges eventlist nevents flags timeout
+372 thread_selfid
+373 ledger cmd arg1 arg2 arg3
+374 kevent_qos fd changelist nchanges eventlist nevents data_out data_available flags
+375 kevent_id id changelist nchanges eventlist nevents data_out data_available flags
+380 __mac_execve fname argp envp mac_p
+381 __mac_syscall policy call arg
+382 __mac_get_file path_p mac_p
+383 __mac_set_file path_p mac_p
+384 __mac_get_link path_p mac_p
+385 __mac_set_link path_p mac_p
+386 __mac_get_proc mac_p
+387 __mac_set_proc mac_p
+388 __mac_get_fd fd mac_p
+389 __mac_set_fd fd mac_p
+390 __mac_get_pid pid mac_p
+394 pselect nd in ou ex ts mask
+395 pselect_nocancel nd in ou ex ts mask
+396 read_nocancel fd cbuf nbyte
+397 write_nocancel fd cbuf nbyte
+398 open_nocancel path flags mode
+399 close_nocancel fd
+400 wait4_nocancel pid status options rusage
+401 recvmsg_nocancel s msg flags
+402 sendmsg_nocancel s msg flags
+403 recvfrom_nocancel s buf len flags from fromlenaddr
+404 accept_nocancel s name anamelen
+405 msync_nocancel addr len flags
+406 fcntl_nocancel fd cmd arg
+407 select_nocancel nd in ou ex tv
+408 fsync_nocancel fd
+409 connect_nocancel s name namelen
+410 sigsuspend_nocancel mask
+411 readv_nocancel fd iovp iovcnt
+412 writev_nocancel fd iovp iovcnt
+413 sendto_nocancel s buf len flags to tolen
+414 pread_nocancel fd buf nbyte offset
+415 pwrite_nocancel fd buf nbyte offset
+416 waitid_nocancel idtype id infop options
+417 poll_nocancel fds nfds timeout
+418 msgsnd_nocancel msqid msgp msgsz msgflg
+419 msgrcv_nocancel msqid msgp msgsz msgtyp msgflg
+420 sem_wait_nocancel sem
+421 aio_suspend_nocancel aiocblist nent timeoutp
+422 __sigwait_nocancel set sig
+423 __semwait_signal_nocancel cond_sem mutex_sem timeout relative tv_sec tv_nsec
+424 __mac_mount type path flags data mac_p
+425 __mac_get_mount path mac_p
+426 __mac_getfsstat buf bufsize mac macsize flags
+427 fsgetpath buf bufsize fsid objid
+428 audit_session_self
+429 audit_session_join port
+430 fileport_makeport fd portnamep
+431 fileport_makefd port
+432 audit_session_port asid portnamep
+433 pid_suspend pid
+434 pid_resume pid
+435 pid_hibernate pid
+436 pid_shutdown_sockets pid level
+439 kas_info selector value size
+440 memorystatus_control command pid flags buffer buffersize
+441 guarded_open_np path guard guardflags flags mode
+442 guarded_close_np fd guard
+443 guarded_kqueue_np guard guardflags
+444 change_fdguard_np fd guard guardflags nguard nguardflags fdflagsp
+445 usrctl flags
+446 proc_rlimit_control pid flavor arg
+447 connectx socket endpoints associd flags iov iovcnt len connid
+448 disconnectx s aid cid
+449 peeloff s aid
+450 socket_delegate domain type protocol epid
+451 telemetry cmd deadline interval leeway arg4 arg5
+452 proc_uuid_policy operation uuid uuidlen flags
+453 memorystatus_get_level level
+454 system_override timeout flags
+455 vfs_purge
+456 sfi_ctl operation sfi_class time out_time
+457 sfi_pidctl operation pid sfi_flags out_sfi_flags
+458 coalition operation cid flags
+459 coalition_info flavor cid buffer bufsize
+460 necp_match_policy parameters parameters_size returned_result
+461 getattrlistbulk dirfd alist attributeBuffer bufferSize options
+462 clonefileat src_dirfd src dst_dirfd dst flags
+463 openat fd path flags mode
+464 openat_nocancel fd path flags mode
+465 renameat fromfd from tofd to
+466 faccessat fd path amode flag
+467 fchmodat fd path mode flag
+468 fchownat fd path uid gid flag
+469 fstatat fd path ub flag
+470 fstatat64 fd path ub flag
+471 linkat fd1 path fd2 link flag
+472 unlinkat fd path flag
+473 readlinkat fd path buf bufsize
+474 symlinkat path1 fd path2
+475 mkdirat fd path mode
+476 getattrlistat fd path alist attributeBuffer bufferSize options
+477 proc_trace_log pid uniqueid
+478 bsdthread_ctl cmd arg1 arg2 arg3
+479 openbyid_np fsid objid oflags
+480 recvmsg_x s msgp cnt flags
+481 sendmsg_x s msgp cnt flags
+482 thread_selfusage
+483 csrctl op useraddr usersize
+484 guarded_open_dprotected_np path guard guardflags flags dpclass dpflags mode
+485 guarded_write_np fd guard cbuf nbyte
+486 guarded_pwrite_np fd guard buf nbyte offset
+487 guarded_writev_np fd guard iovp iovcnt
+488 renameatx_np fromfd from tofd to flags
+489 mremap_encrypted addr len cryptid cputype cpusubtype
+490 netagent_trigger agent_uuid agent_uuidlen
+491 stack_snapshot_with_config stackshot_config_version stackshot_config stackshot_config_size
+492 microstackshot tracebuf tracebuf_size flags
+493 grab_pgo_data uuid flags buffer size
+494 persona operation flags info id idlen path
+496 mach_eventlink_signal eventlink_port signal_count
+497 mach_eventlink_wait_until eventlink_port wait_count deadline clock_id option
+498 mach_eventlink_signal_wait_until eventlink_port wait_count signal_count deadline clock_id option
+499 work_interval_ctl operation work_interval_id arg len
+500 getentropy buffer size
+501 necp_open flags
+502 necp_client_action necp_fd action client_id client_id_len buffer buffer_size
+503 __nexus_open init init_len
+504 __nexus_register ctl reg reg_len prov_uuid prov_uuid_len
+505 __nexus_deregister ctl prov_uuid prov_uuid_len
+506 __nexus_create ctl prov_uuid prov_uuid_len nx_uuid nx_uuid_len
+507 __nexus_destroy ctl nx_uuid nx_uuid_len
+508 __nexus_get_opt ctl opt aoptval aoptlen
+509 __nexus_set_opt ctl opt aoptval optlen
+510 __channel_open init init_len
+511 __channel_get_info c cinfo cinfolen
+512 __channel_sync c mode flags
+513 __channel_get_opt c opt aoptval aoptlen
+514 __channel_set_opt c opt aoptval optlen
+515 ulock_wait operation addr value timeout
+516 ulock_wake operation addr wake_value
+517 fclonefileat src_fd dst_dirfd dst flags
+518 fs_snapshot op dirfd name1 name2 data flags
+520 terminate_with_payload pid reason_namespace reason_code payload payload_size reason_string reason_flags
+521 abort_with_payload reason_namespace reason_code payload payload_size reason_string reason_flags
+522 necp_session_open flags
+523 necp_session_action necp_fd action in_buffer in_buffer_length out_buffer out_buffer_length
+524 setattrlistat fd path alist attributeBuffer bufferSize options
+525 net_qos_guideline param param_len
+526 fmount type fd flags data
+527 ntp_adjtime tp
+528 ntp_gettime ntvp
+529 os_fault_with_payload reason_namespace reason_code payload payload_size reason_string reason_flags
+530 kqueue_workloop_ctl cmd options addr sz
+531 __mach_bridge_remote_time local_timestamp
+532 coalition_ledger operation cid buffer bufsize
+533 log_data tag flags buffer size
+534 memorystatus_available_memory
+535 objc_bp_assist_cfg_np adr ctl
+536 shared_region_map_and_slide_2_np files_count files mappings_count mappings_u
+537 pivot_root new_rootfs_path_before old_rootfs_path_after
+538 task_inspect_for_pid target_tport pid t
+539 task_read_for_pid target_tport pid t
+540 preadv fd iovp iovcnt offset
+541 pwritev fd iovp iovcnt offset
+542 preadv_nocancel fd iovp iovcnt offset
+543 pwritev_nocancel fd iovp iovcnt offset
+544 ulock_wait2 operation addr value timeout value2
+545 proc_info_extended_id callnum pid flavor flags ext_id arg buffer buffersize
+546 tracker_action action buffer buffer_size
+547 debug_syscall_reject packed_selectors
+548 debug_syscall_reject_config packed_selectors1 packed_selectors2 flags
+549 graftdmg dmg_fd mountdir graft_type gda
+550 map_with_linking_np regions region_count link_info link_info_size
+551 freadlink fd buf bufsize
+552 record_system_event type subsystem event payload
+553 mkfifoat fd path mode
+554 mknodat fd path mode dev
+555 ungraftdmg mountdir flags
+556 coalition_policy_set cid flavor value
+557 coalition_policy_get cid flavor

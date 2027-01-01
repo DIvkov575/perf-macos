@@ -9,7 +9,7 @@ Apple's `kperf`. No virtual machine.
     perf record [-e EVENTS -c PERIOD | -F HZ] [-g] [-p PID | -a] [-C CPUS] [-o FILE] [-- ./program]
     perf report | annotate | script | diff | evlist    # Linux perf's own code and screens
     perf stat ...                                      # Linux perf's own code, options and output
-    perf top [-p PID] [-d SECONDS] [-g]
+    perf top [-a] [-p PID] [-d SECONDS] [-F HZ] [-g] [-z] [--stdio]
     perf sched record [--] ./program
     perf sched latency | timehist | map | script | replay   # Linux perf's own code
     perf trace [-s] [-p PID] [-e NAMES] [-o FILE] [-- ./program]
@@ -26,9 +26,16 @@ Any program running as you can then sample your own processes, including ones al
   For `stat`, `port/events.c` stands in for `perf_event_open`, on top of exact per-thread counting
   at every context switch. For `sched`, `sched record` writes macOS scheduler events as Linux's
   `sched:sched_switch`, `sched_wakeup` and `sched_stat_runtime` tracepoints (libtraceevent 1.8.7).
-- Written for macOS: `record`, `sched record`, `top`, `list`, `trace`. `trace` shows BSD system calls only, prints
-  arguments as raw numbers, and reads like Linux `perf trace` without being its code. Option names follow Linux. An option that
-  is not implemented is an error. `top` is a refreshing text view, not Linux's screen.
+- Written for macOS, printing in Linux perf's layouts: `record`, `sched record`, `top`, `trace`,
+  `list`. The layouts were copied from Linux perf's source; they have not been compared side by
+  side with a Linux machine. Option names follow Linux. An option that is not implemented is an
+  error.
+- `trace` shows BSD system calls. macOS logs the first four arguments; any others show as `...`.
+  Flags and pointers are numbers, not names. Paths are the ones the kernel looked up, which can
+  differ from the text passed in when a symlink is involved.
+- `top` samples without pause. Older samples lose 1/8 of their weight per refresh, as in Linux;
+  `-z` shows only the latest interval. Keys: arrows, page up and down, `q`. It cannot annotate
+  or zoom.
 
 ## Missing
 - `lock`, `mem`, `c2c`, `kmem`, `kwork`, `timechart`, `kvm`, `probe`, `ftrace`, `inject`, `data`, `bench`, `test`.

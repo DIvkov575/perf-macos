@@ -22,6 +22,7 @@ command -v brew >/dev/null || { echo "needs Homebrew" >&2; exit 1; }
 rm -rf "$share"; mkdir -p "$share/src" "$share/share/doc/perf-tip" "$bin"
 install -m 755 "$work/out/perf" "$share/perf"
 install -m 755 "$repo/perf-mac" "$share/perf-mac"
+install -m 644 "$repo/port/syscalls.tbl" "$share/syscalls.tbl"
 install -m 644 "$work/linux/tools/perf/Documentation/tips.txt" "$share/share/doc/perf-tip/tips.txt"
 for f in convert.py Makefile rec.c count.h images.c; do install -m 644 "$repo/src/$f" "$share/src/$f"; done
 for f in rec images.dylib; do install -m 755 "$repo/src/$f" "$share/src/$f"; done
