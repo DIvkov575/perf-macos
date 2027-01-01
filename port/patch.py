@@ -81,3 +81,7 @@ edit("util/cpumap.c", "static int cpu__get_topology_int(int cpu, const char *nam
      "static int cpu__get_topology_int(int cpu, const char *name, int *value)\n{\n\t*value = !strcmp(name, \"core_id\") ? cpu : 0;\n\treturn 0;\n")
 # no CPU ID register access: say so quietly instead of warning
 edit("arch/arm64/util/header.c", "char *get_cpuid_str(struct perf_pmu *pmu)\n{\n", "char *get_cpuid_str(struct perf_pmu *pmu)\n{\n\treturn strdup(\"0x0000000061000000\");\n")
+
+# trace: system calls, implemented by perf-mac
+edit("perf.c", "\t{ \"kvm\",\tcmd_kvm,\t0 },\n", "\t{ \"kvm\",\tcmd_kvm,\t0 },\n\t{ \"trace\",\tcmd_trace,\t0 },\n")
+edit("perf.c", "\tif (strstarts(cmd, \"trace\")) {", "\tif (0 && strstarts(cmd, \"trace\")) {")

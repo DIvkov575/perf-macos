@@ -55,6 +55,18 @@ perf stat -e ref-cycles ./work > out 2>&1; check "stat says what it cannot count
 r=$(echo hi | perf stat -e instructions sh -c 'read x; echo $x; exit 3' 2>/dev/null); rc=$?
 check "stat keeps stdin and exit code" test "$rc $r" = "3 hi"
 
+perf trace -o out sh -c 'cat /etc/hosts >/dev/null; ls /nonexistent 2>/dev/null; true'
+check "trace follows children" has 'ENOENT' out
+check "trace starts at the command" sh -c 'head -1 out | grep -q execve'
+perf trace -s -- ./app > out 2>&1; check "trace -s" has '^ +mmap +[0-9]+' out
+perf trace -o out sh -c '/usr/bin/top -l 2 >/dev/null; true'
+# sh itself makes a few hundred calls; top, which runs as root, would add thousands
+check "trace hides setuid children" test "$(wc -l < out)" -lt 1500
+./spin & sp=$!; sleep 0.3
+perf record -e branches -F 1000 -p $sp -o f.data -- sleep 3 >/dev/null 2>&1
+n=$(perf script -i f.data -F time 2>/dev/null | wc -l); kill $sp
+check "record -F with a hardware event (1000 Hz for 3 s)" test "$n" -gt 2200 -a "$n" -lt 4200
+
 /usr/bin/top -l 0 >/dev/null 2>&1 & root=$!; sleep 1          # setuid root, started by us
 check "record refuses a setuid process" sh -c '! perf record -p "$1" -o x.data -- sleep 1' sh $root
 check "stat refuses a setuid process" sh -c '! perf stat -p "$1" -e instructions sleep 1' sh $root

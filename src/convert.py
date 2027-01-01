@@ -212,8 +212,8 @@ def write_perf_data(path, events, comm, maps, samples, callchain):
         data += rec(3, 2, struct.pack("<II", pid, tid) + cstr(comm.get(pid, "?")[:15]))
     for pid, start, size, pgoff, file in maps:
         data += rec(10, 2, struct.pack("<IIQQQIIQQII", pid, pid, start, size, pgoff, 0, 0, 0, 0, 5, 2) + cstr(file))
-    for ev, pid, tid, time, ip, chain in sorted(samples, key=lambda s: s[3]):
-        body = struct.pack("<QQIIQQ", ev + 1, ip, pid, tid & 0xFFFFFFFF, time, events[ev][1])
+    for ev, pid, tid, time, ip, chain, weight in sorted(samples, key=lambda s: s[3]):
+        body = struct.pack("<QQIIQQ", ev + 1, ip, pid, tid & 0xFFFFFFFF, time, weight)
         if callchain:
             body += struct.pack("<QQ", len(chain) + 1, CONTEXT_USER) + struct.pack("<%dQ" % len(chain), *chain)
         data += rec(9, 2, body)
@@ -250,10 +250,13 @@ def convert(workdir, outpath, events, default_comm, callchain):
             rows[int(load, 16)] = (int(slide, 16), path)
         images[int(f.rsplit(".", 1)[1])] = rows
     raw = []
+    period = [e[1] for e in events]                  # -F changes periods while recording
     for line in open(workdir + "/samples"):
         p = line.split()
-        if len(p) >= 5:
-            raw.append((int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4], 16), [int(x, 16) & 0x7FFFFFFFFFFF for x in p[5:]]))
+        if p and p[0] == "P":
+            period[int(p[1])] = int(p[2])
+        elif len(p) >= 5:
+            raw.append((int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4], 16), [int(x, 16) & 0x7FFFFFFFFFFF for x in p[5:]], period[int(p[0])]))
     for pid in {r[1] for r in raw}:
         rows = images.get(pid, {})
         for load, path in cached:                      # same address in every process
@@ -296,7 +299,7 @@ def convert(workdir, outpath, events, default_comm, callchain):
         return path, bisect.bisect_right(addrs, addr - load + vm)
 
     used, samples = set(), []
-    for ev, pid, tid, time, pc, frames in raw:
+    for ev, pid, tid, time, pc, frames, weight in raw:
         if not pc:                                     # timer sample: the stack's top is the PC
             if not frames:
                 continue
@@ -314,7 +317,7 @@ def convert(workdir, outpath, events, default_comm, callchain):
             if hit:
                 used.add((pid,) + hit)
                 hits.setdefault(hit[1], set()).add(a - hit[0] + loaded[hit[1]][2])
-        samples.append((ev, pid, tid, time, pc, chain))
+        samples.append((ev, pid, tid, time, pc, chain, weight))
     for path, addrs in hits.items():
         vmsize, elf, vm, _ = loaded[path]
         fill_text(elf, vm, vmsize, *contents[path], addrs)

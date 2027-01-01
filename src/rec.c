@@ -49,7 +49,7 @@ static pend pends[1024];
 static struct { uint64_t tid, ts, pc; int ev, pid, live, ustack; } cpu[256];
 static FILE *out;
 static const char *dir;
-static long nsamples;
+static long nsamples, fired[8];
 static int slot_ev[16];
 static mach_timebase_info_data_t tb;
 
@@ -58,7 +58,7 @@ static void emit(pend *p) {
     fprintf(out, "%d %d %llu %llu %llx", p->ev, p->pid, p->tid, p->ts * tb.numer / tb.denom, p->pc);
     for (int i = 0; i < p->have && i < p->want; i++) fprintf(out, " %llx", p->frames[i]);
     fputc('\n', out);
-    p->live = 0; nsamples++;
+    p->live = 0; nsamples++; fired[p->ev & 7]++;
 }
 static pend *slot(uint64_t tid) {
     for (unsigned i = 0, h = tid % 1024; i < 1024; i++, h = (h + 1) % 1024) {
@@ -172,11 +172,13 @@ static void drain(kd_buf *buf, int *wrapped) {
     kbufinfo bi; size_t bl = sizeof bi;
     if (!kd(KERN_KDGETBUF, 0, &bi, &bl) && (bi.flags & 0x8)) (*wrapped)++;
     size_t len = NBUF * sizeof *buf;
+    batch++;
     if (!kd(KERN_KDREADTR, 0, buf, &len)) for (size_t i = 0; i < len; i++) count_event(&buf[i]);
 }
 
 static int count_main(int argc, char **argv) {
     int i = 2, rc = 1, wrapped = 0;
+    tracing = !strcmp(argv[1], "-trace");
     if (i < argc && !strcmp(argv[i], "-a")) { all_procs = 1; i++; }
     else if (i + 1 < argc && !strcmp(argv[i], "-p")) { target_pid = atoi(argv[i + 1]); i += 2; }
     else return 2;
@@ -204,11 +206,12 @@ static int count_main(int argc, char **argv) {
     signal(SIGTERM, on_signal); signal(SIGHUP, on_signal);
     kd_buf *buf = malloc(NBUF * sizeof *buf);
     clear_counters();
+    uint32_t n = 0;
+    if (!tracing) {                       /* system call tracing needs no counters */
     CHECK(kpc_force_all_ctrs_set(1));
     CHECK(kpc_set_config(2, cfg));
     CHECK(kpc_set_counting(3));
     CHECK(kpc_set_thread_counting(3));
-    uint32_t n = 0;
     CHECK(kperf_action_count_get(&n));
     if (n < 1) CHECK(kperf_action_count_set(1));
     CHECK(kperf_action_samplers_set(1, 1 << 5));       /* per-CPU counters only: idle is sampled too */
@@ -221,13 +224,14 @@ static int count_main(int argc, char **argv) {
     if (n < 1) CHECK(kperf_timer_count_set(1));
     CHECK(kperf_timer_period_set(0, 10000000ULL * tb.denom / tb.numer));
     CHECK(kperf_timer_action_set(0, 1));
+    }
     kd(KERN_KDREMOVE, 0, NULL, NULL);
     CHECK(kd(KERN_KDSETBUF, NBUF, NULL, NULL));
     CHECK(kd(KERN_KDSETUP, 0, NULL, NULL));
     kd_reg reg = {0x40000, 0x01000000, 0x26000000, 0, 0};
     size_t sz = sizeof reg;
     CHECK(kd(KERN_KDSETREG, 0, &reg, &sz));
-    CHECK(kperf_sample_set(1));
+    if (!tracing) CHECK(kperf_sample_set(1));
     CHECK(kd(KERN_KDENABLE, 1, NULL, NULL));
     /* threads that already exist; later ones arrive as NEWTHREAD events */
     kbufinfo bi; size_t bl = sizeof bi;
@@ -235,7 +239,7 @@ static int count_main(int argc, char **argv) {
     size_t mlen = (size_t)bi.nkdthreads * sizeof(kd_threadmap);
     kd_threadmap *map = malloc(mlen + 1);
     CHECK(kd(KERN_KDTHRMAP, 0, map, &mlen));
-    for (size_t j = 0; target_pid && j < mlen / sizeof *map; j++) if (map[j].pid == target_pid) set_find(map[j].thread, 1);
+    for (size_t j = 0; target_pid && j < mlen / sizeof *map; j++) if (map[j].pid == target_pid) { int h = set_find(map[j].thread, 1); if (h >= 0) set[h].pid = target_pid; }
     free(map);
     uint64_t t0 = mach_absolute_time();
     printf("READY\n"); fflush(stdout);
@@ -243,10 +247,14 @@ static int count_main(int argc, char **argv) {
         struct pollfd p = {0, POLLIN, 0};
         int asked = poll(&p, 1, 10) > 0;
         drain(buf, &wrapped);
+        if (tracing) fflush(stdout);
         if (!asked) continue;
         char line[64];
         ssize_t got = read(0, line, sizeof line);
-        if (got <= 0) break;
+        if (got <= 0) {
+            if (tracing) { drain(buf, &wrapped); printf("W %d\n", wrapped); fflush(stdout); }
+            break;
+        }
         usleep(20000);                      /* let the next timer tick close running slices */
         drain(buf, &wrapped);
         printf("T %llu %d\n", (mach_absolute_time() - t0) * tb.numer / tb.denom, wrapped);
@@ -277,7 +285,7 @@ int main(int argc, char **argv) {
     mach_timebase_info(&tb);
     fw = dlopen("/System/Library/PrivateFrameworks/kperf.framework/kperf", RTLD_LAZY);
     if (!fw) { fprintf(stderr, "perf: %s\n", dlerror()); return 1; }
-    if (!strcmp(argv[1], "-count")) return count_main(argc, argv);
+    if (!strcmp(argv[1], "-count") || !strcmp(argv[1], "-trace")) return count_main(argc, argv);
     dir = argv[1];
     struct stat ds;
     if (dir[0] != '/' || lstat(dir, &ds) || !S_ISDIR(ds.st_mode) || ds.st_uid != uid) { fprintf(stderr, "perf: bad work directory\n"); return 1; }
@@ -302,8 +310,8 @@ int main(int argc, char **argv) {
             }
         } else return 2;
     }
-    timer_mode = hz != 0;
-    if ((!ev) == (!hz) || hz > 20000) { fprintf(stderr, "perf: need events, or a frequency up to 20000 Hz\n"); return 2; }
+    timer_mode = hz != 0 && !ev;        /* with events, -F adjusts their periods instead */
+    if ((!ev && !hz) || hz > 20000) { fprintf(stderr, "perf: need events, or a frequency up to 20000 Hz\n"); return 2; }
     if (target_pid && !owned_by_user(target_pid)) { fprintf(stderr, "perf: process %d does not exist or is not yours\n", target_pid); return 1; }
     if (!cmd && !target_pid && !all_procs) return 2;
     FN(int, kpc_force_all_ctrs_set, int);
@@ -383,7 +391,7 @@ int main(int argc, char **argv) {
     CHECK(kd(KERN_KDENABLE, 1, NULL, NULL));
     struct rusage_info_v4 before = {0}, after = {0}; struct rusage ru = {0};
     if (target_pid) proc_pid_rusage(target_pid, RUSAGE_INFO_V4, (rusage_info_t *)&before);
-    uint64_t t0 = mach_absolute_time();
+    uint64_t t0 = mach_absolute_time(), tuned = t0;
     if (cmd) write(go[1], "g", 1);
     for (int fin = 0, st; !fin || fin++ < 3;) {          /* two extra drains after the end */
         if (!fin && cmd) {
@@ -404,6 +412,28 @@ int main(int argc, char **argv) {
         size_t len = NBUF * sizeof *buf;
         CHECK(kd(KERN_KDREADTR, 0, buf, &len));
         for (size_t i = 0; i < len; i++) handle(&buf[i]);
+        uint64_t now = mach_absolute_time(), window = (now - tuned) * tb.numer / tb.denom;
+        if (ev && hz && window > 100000000) {                    /* steer each event towards -F */
+            int changed = 0;
+            for (int k = 0; k < 8; k++) {
+                if (!act[k]) continue;
+                int e = slot_ev[k + 2];
+                double ratio = (double)fired[e] / ((double)window / 1e9 * hz);
+                fired[e] = 0;
+                if (ratio > 0.8 && ratio < 1.25) continue;
+                ratio = ratio > 16 ? 16 : ratio < 1.0 / 16 ? 1.0 / 16 : ratio;
+                uint64_t next = (uint64_t)((double)per[k] * ratio);
+                if (next < 1000) next = 1000;
+                if (next != per[k]) { per[k] = next; changed = 1; }
+            }
+            if (changed) {                       /* new periods only take effect across a restart */
+                kpc_set_counting(0);
+                kpc_set_period(2, per);
+                kpc_set_counting(2);
+                for (int k = 0; k < 8; k++) if (act[k]) fprintf(out, "P %d %llu\n", slot_ev[k + 2], per[k]);
+            }
+            tuned = now;
+        }
     }
     for (int i = 0; i < 1024; i++) emit(&pends[i]);
     uint64_t elapsed = (mach_absolute_time() - t0) * tb.numer / tb.denom;

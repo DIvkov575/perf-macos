@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The macOS half of perf: record, top and list, on top of kperf. Run by the perf binary.
 Option names follow Linux perf; anything not implemented is an error, never ignored."""
-import ctypes, os, plistlib, getpass, shlex, shutil, signal, subprocess, sys, tempfile, time
+import errno, getpass, os, plistlib, re, select, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SRC = os.path.join(HERE, "src")
@@ -168,13 +168,17 @@ def record(argv):
         args += ["-F", str(hz)]
         events = [("cpu-clock", 10 ** 9 // hz, 1, 0)]
     else:
-        if freq is not None:
-            die("-F is only available for the default cpu-clock event; use -c with hardware events")
+        if freq is not None and count is not None:
+            die("use -F or -c, not both")
         chosen = assign(names or ["cycles"])
         periods = [number(count, "-c") if count is not None else e[3] for e in chosen]
+        if freq is not None:      # start sparse: the recorder tunes down to the rate within a few windows
+            periods = [e[3] * 20 for e in chosen]
         if min(periods) < 1000:
             die("-c must be at least 1000")
         args += ["-e", ",".join("%d:%d:%d" % (e[1], e[2], p) for e, p in zip(chosen, periods))]
+        if freq is not None:
+            args += ["-F", str(number(freq, "frequency"))]
         events = [(e[0], p, 0, i) for i, (e, p) in enumerate(zip(chosen, periods))]
     out = os.path.abspath(o.get("output", "perf.data"))
     if os.path.isfile(out):
@@ -233,6 +237,119 @@ def top(argv):
     return 0
 
 
+def syscall_names():
+    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+    found = re.findall(r"#define\s+SYS_(\w+)\s+(\d+)", open(sdk + "/usr/include/sys/syscall.h").read())
+    return {int(n): name for name, n in found}
+
+
+def trace(argv):
+    o = Options(argv, {"-s": "summary", "--summary": "summary"},
+                {"-p": "pid", "--pid": "pid", "-e": "event", "--expr": "event", "-o": "output", "--output": "output"})
+    pid = o.get("pid")
+    if pid is None and not o.command:
+        die("usage: perf trace [-s] [-p PID] [-e NAMES] [-o FILE] [--] COMMAND")
+    if not os.path.exists(HELPER):
+        die("the recorder is not installed; run install.sh")
+    names = syscall_names()
+    only = set(n for v in o.all("event") for n in v.split(",") if n)
+    if only - set(names.values()):
+        die("unknown system call: " + ", ".join(sorted(only - set(names.values()))))
+    child, gate = None, None
+    if o.command:
+        program = shutil.which(o.command[0])
+        if not program:
+            die("command not found: " + o.command[0])
+        read_end, gate = os.pipe()
+        child = os.fork()
+        if not child:                      # wait until the tracer is ready, then become the command
+            os.close(gate)
+            if os.read(read_end, 1):
+                os.execv(program, o.command)
+            os._exit(127)
+        os.close(read_end)
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    helper = subprocess.Popen(["sudo", "-n", HELPER, "-trace", "-p", pid or str(child)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    if helper.stdout.readline() != b"READY\n":
+        if child:
+            os.kill(child, signal.SIGKILL)
+        die("tracing could not start")
+    stop = []
+    if child:
+        os.write(gate, b"g")
+    else:
+        signal.signal(signal.SIGINT, lambda *_: stop.append(1))
+    out = open(o.get("output"), "w") if o.get("output") else sys.stderr
+    entered, stats, first, status, buffered = {}, {}, [None], [0], [b""]
+
+    def handle(line):
+        p = line.split()
+        if p and p[0] == b"W":
+            if int(p[1]):
+                print("perf: WARNING: trace buffer wrapped, events were lost", file=sys.stderr)
+            return
+        kind, ts, tid, owner, code = p[0], int(p[1]), int(p[2]), int(p[3]), int(p[4])
+        a = [int(x) for x in p[5:9]]
+        name = names.get(code, "syscall_%d" % code)
+        if child and first[0] is None and name != "execve":
+            return                                  # our own wait for the tracer to be ready
+        first[0] = ts if first[0] is None else first[0]
+        if kind == b"E":
+            entered[tid] = (ts, code, a)
+            if name != "exit":
+                return
+        start = entered.pop(tid, None)
+        if only and name not in only:
+            return
+        dur = (ts - start[0]) / 1e6 if start and start[1] == code else None
+        err = a[0] if kind == b"X" else 0
+        s = stats.setdefault((owner, name), [0, 0, []])
+        s[0] += 1
+        s[1] += bool(err)
+        if dur is not None:
+            s[2].append(dur)
+        if not o.get("summary"):
+            args = ", ".join("0x%x" % v if v > 9 else str(v) for v in start[2][:3]) if start else ""
+            result = "" if kind == b"E" else " = -1 (%s)" % errno.errorcode.get(err, err) if err else " = %d" % a[1]
+            print("%10.3f (%7s ms): %d/%d %s(%s)%s" % ((ts - first[0]) / 1e6, "?" if dur is None else "%.3f" % dur,
+                                                     owner, tid, name, args, result), file=out)
+
+    finished = False
+    while True:
+        if select.select([helper.stdout], [], [], 0.05)[0]:
+            chunk = os.read(helper.stdout.fileno(), 1 << 16)
+            if not chunk:
+                break
+            *lines, buffered[0] = (buffered[0] + chunk).split(b"\n")
+            for line in lines:
+                handle(line)
+        if not finished:
+            if child:
+                done, st = os.waitpid(child, os.WNOHANG)
+                if done:
+                    status[0] = os.waitstatus_to_exitcode(st)
+                    finished = True
+            elif stop or subprocess.call(["kill", "-0", pid], stderr=subprocess.DEVNULL):
+                finished = True
+            if finished:
+                time.sleep(0.05)
+                helper.stdin.close()
+    helper.wait()
+    signal.signal(signal.SIGINT, old)
+    if o.get("summary"):
+        for owner in sorted({k[0] for k in stats}):
+            rows = sorted(((n, s) for (p, n), s in stats.items() if p == owner), key=lambda r: -sum(r[1][2]))
+            print("\n process %d, %d events\n" % (owner, sum(s[0] for _, s in rows)), file=out)
+            print("   %-20s %8s %7s %11s %9s %9s %9s" % ("syscall", "calls", "errors", "total", "min", "avg", "max"), file=out)
+            print("   %-20s %8s %7s %11s %9s %9s %9s" % ("", "", "", "(msec)", "(msec)", "(msec)", "(msec)"), file=out)
+            for n, (calls, errors, d) in rows:
+                d = d or [0.0]
+                print("   %-20s %8d %7d %11.3f %9.3f %9.3f %9.3f"
+                      % (n, calls, errors, sum(d), min(d), sum(d) / len(d), max(d)), file=out)
+    return status[0]
+
+
 def install():
     subprocess.run(["make", "-s", "-C", SRC, "rec", "images.dylib"], check=True)
     rule = "%s ALL=(root) NOPASSWD: /Library/macperf/rec" % getpass.getuser()
@@ -268,12 +385,12 @@ def listing(argv):
 def main():
     argv = sys.argv[1:]
     sub = argv.pop(0) if argv else ""
-    commands = {"record": record, "assign": assign_cli, "top": top, "list": listing}
+    commands = {"record": record, "assign": assign_cli, "trace": trace, "top": top, "list": listing}
     if sub == "install":
         return install()
     if sub in commands:
         return commands[sub](argv)
-    die("usage: perf-mac {record|top|list|assign|install}; everything else is in the perf binary")
+    die("usage: perf-mac {record|trace|top|list|assign|install}; everything else is in the perf binary")
 
 
 if __name__ == "__main__":

@@ -49,6 +49,7 @@ static int native(int argc, const char **argv) {
 int cmd_record(int argc, const char **argv) { return native(argc, argv); }
 int cmd_list(int argc, const char **argv) { return native(argc, argv); }
 int cmd_top(int argc, const char **argv) { return native(argc, argv); }
+int cmd_trace(int argc, const char **argv) { return native(argc, argv); }
 static int no(const char **argv) {
     fprintf(stderr, "perf: '%s' needs Linux kernel features and is not available on macOS\n", argv[0]);
     return 1;
