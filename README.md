@@ -10,6 +10,8 @@ Apple's `kperf`. No virtual machine.
     perf report | annotate | script | diff | evlist    # Linux perf's own code and screens
     perf stat ...                                      # Linux perf's own code, options and output
     perf top [-p PID] [-d SECONDS] [-g]
+    perf sched record [--] ./program
+    perf sched latency | timehist | map | script | replay   # Linux perf's own code
     perf trace [-s] [-p PID] [-e NAMES] [-o FILE] [-- ./program]
     perf list
 
@@ -20,18 +22,18 @@ The first install asks for your password once. It puts a root-owned recorder in
 Any program running as you can then sample your own processes, including ones already running.
 
 ## What is Linux perf and what is not
-- Linux perf's own code: `report`, `annotate`, `script`, `diff`, `evlist`, `config`, `version`, `stat`.
+- Linux perf's own code: `report`, `annotate`, `script`, `diff`, `evlist`, `config`, `version`, `stat`, and every `sched` subcommand except `record`.
   For `stat`, `port/events.c` stands in for `perf_event_open`, on top of exact per-thread counting
-  at every context switch.
-- Written for macOS: `record`, `top`, `list`, `trace`. `trace` shows BSD system calls only, prints
+  at every context switch. For `sched`, `sched record` writes macOS scheduler events as Linux's
+  `sched:sched_switch`, `sched_wakeup` and `sched_stat_runtime` tracepoints (libtraceevent 1.8.7).
+- Written for macOS: `record`, `sched record`, `top`, `list`, `trace`. `trace` shows BSD system calls only, prints
   arguments as raw numbers, and reads like Linux `perf trace` without being its code. Option names follow Linux. An option that
   is not implemented is an error. `top` is a refreshing text view, not Linux's screen.
 
 ## Missing
-- `sched`, `lock`, `mem`, `c2c`, `kmem`, `kvm`, `probe`, `ftrace`, `inject`, `data`, `bench`, `test`.
+- `lock`, `mem`, `c2c`, `kmem`, `kwork`, `timechart`, `kvm`, `probe`, `ftrace`, `inject`, `data`, `bench`, `test`.
 - Kernel samples and stacks, tracepoints, context-switch and other kernel events.
 - DWARF and LBR call graphs (frame pointers only).
-- More than 8 hardware events at once.
 
 ## Limits
 - Tested on M2 Max, macOS 26.5.1. Uses Apple's private kperf interface.
@@ -40,9 +42,13 @@ Any program running as you can then sample your own processes, including ones al
 - Apple system binaries (/bin, /usr/bin) cannot be launched under `record`.
 - `cache-misses` means L1 data load misses, not last-level misses.
 - Hardware `cycles` samples show where time goes, but their total includes interrupt overhead.
-- `stat`: at most 8 hardware events besides `cycles` and `instructions` (no rotation), one `-p`
+- `stat`: more hardware events than counters take turns, and Linux scales them and prints the
+  share of time each was counted. `cycles` and `instructions` are always exact. One `-p`
   process at a time. Raw events are `rNNN` with the Apple event number. Hardware events other
   than cycles and instructions count user space only. Do not run two `perf` measurements at once.
+- `sched`: covers the whole machine, but only your processes are named. Others are `other`, with
+  made-up thread numbers, as are processes that live under about 10 ms. Priorities are macOS's
+  (higher is more urgent).
 - Symbols are cached in `~/.cache/macperf-symbols`.
 - `port/compat` holds stand-ins for Linux headers. `elf.h` there is from glibc (LGPL).
   `perf` itself is GPLv2 and is fetched at build time.

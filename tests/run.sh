@@ -8,6 +8,7 @@ clang -g -O1 -fno-omit-frame-pointer "$here/app.c" -L. -lchase -o app || exit 1
 clang -g -O1 "$here/kids.c" -L. -lchase -o kids || exit 1
 clang -g -O1 "$here/spin.c" -o spin || exit 1
 clang -O2 "$here/work.c" -o work || exit 1
+clang -O1 "$here/pingpong.c" -o pingpong || exit 1
 clang++ -std=c++17 -g -O1 "$here/v.cpp" -o v || exit 1
 fail=0
 check() { name=$1; shift; if "$@" >check.log 2>&1; then echo "ok    $name"; else echo "FAIL  $name"; tail -5 check.log; fail=1; fi; }
@@ -52,6 +53,26 @@ n=$(value -e branches ./work); check "stat hardware event" test "$n" -gt 1200000
 n=$(value -e r8d ./work); check "stat raw event" test "$n" -gt 1200000000
 n=$(value -e L1-dcache-load-misses ./app); check "stat cache event" test "$n" -gt 10000000
 perf stat -e ref-cycles ./work > out 2>&1; check "stat says what it cannot count" has 'not supported' out
+# more events than counters: groups take turns and Linux scales the counts
+many=instructions,branches,branch-misses,cache-misses,L1-dcache-store-misses,dTLB-load-misses,L1-icache-load-misses,iTLB-load-misses,r97,r95,r96,r8e,r8f,r90,r9a,r98,r99,r8c
+rm -f truth; perf stat -x , -e $many ./work > out 2>&1; want=$(awk '{s += $3} END {printf "%.0f", s}' truth)
+n=$(awk -F, '$3 == "instructions" {print $1}' out)
+check "rotation: every event counted" sh -c '! grep -q "not " out && test $(grep -c . out) -ge 18'
+check "rotation: instructions stay exact" awk "BEGIN { d = (${n:-0} - $want) / $want; exit !(d < 0.01 && d > -0.01) }"
+n=$(awk -F, '$3 == "branches" {print $1}' out)
+check "rotation: scaled branches (20%)" test "${n:-0}" -gt 960000000 -a "${n:-0}" -lt 1460000000
+
+/usr/bin/top -l 0 >/dev/null 2>&1 & root=$!
+perf sched record -o sc.data -- ./pingpong >/dev/null 2>&1; kill $root 2>/dev/null
+perf script -i sc.data > out 2>/dev/null
+n=$(grep -c 'sched_switch: prev_comm=pingpong ' out); check "sched: ping-pong switches" test "$n" -ge 3900 -a "$n" -le 4600
+n=$(grep -c 'sched_wakeup: comm=pingpong ' out); check "sched: ping-pong wakeups" test "$n" -ge 3900 -a "$n" -le 4600
+check "sched: other users are unnamed" sh -c '! grep -qE "comm=(top|WindowServer|launchd|kernel_task) " out'
+check "sched latency" sh -c 'perf sched latency -i sc.data 2>/dev/null | grep -qE "pingpong.*ms"'
+check "sched timehist" sh -c 'perf sched timehist -i sc.data 2>/dev/null | grep -q "pingpong\["'
+check "sched map" sh -c 'perf sched map -i sc.data 2>/dev/null | grep -q "=> pingpong"'
+check "sched replay" sh -c 'perf sched replay -i sc.data -r 1 2>/dev/null | grep -q "#1  :"'
+
 r=$(echo hi | perf stat -e instructions sh -c 'read x; echo $x; exit 3' 2>/dev/null); rc=$?
 check "stat keeps stdin and exit code" test "$rc $r" = "3 hi"
 

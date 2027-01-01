@@ -168,27 +168,39 @@ static void clear_counters(void) {
 }
 #include "count.h"
 
+static void sched_event(const kd_buf *e);
+static int scheduling;
 static void drain(kd_buf *buf, int *wrapped) {
     kbufinfo bi; size_t bl = sizeof bi;
     if (!kd(KERN_KDGETBUF, 0, &bi, &bl) && (bi.flags & 0x8)) (*wrapped)++;
     size_t len = NBUF * sizeof *buf;
     batch++;
-    if (!kd(KERN_KDREADTR, 0, buf, &len)) for (size_t i = 0; i < len; i++) count_event(&buf[i]);
+    if (!kd(KERN_KDREADTR, 0, buf, &len)) for (size_t i = 0; i < len; i++) {
+        if (scheduling) sched_event(&buf[i]); else count_event(&buf[i]);
+    }
 }
 
 static int count_main(int argc, char **argv) {
     int i = 2, rc = 1, wrapped = 0;
     tracing = !strcmp(argv[1], "-trace");
-    if (i < argc && !strcmp(argv[i], "-a")) { all_procs = 1; i++; }
+    scheduling = !strcmp(argv[1], "-sched");
+    if (scheduling) { all_procs = 1; tracing = 1; }          /* no counters, output as it happens */
+    else if (i < argc && !strcmp(argv[i], "-a")) { all_procs = 1; i++; }
     else if (i + 1 < argc && !strcmp(argv[i], "-p")) { target_pid = atoi(argv[i + 1]); i += 2; }
     else return 2;
     if (!all_procs && (target_pid <= 0 || !owned_by_user(target_pid))) { fprintf(stderr, "perf: process %d does not exist or is not yours\n", target_pid); return 1; }
-    uint64_t cfg[32] = {0};
-    for (char *s = i < argc ? strtok(argv[i], ",") : NULL; s; s = strtok(NULL, ",")) {
-        unsigned k; unsigned long long sel;
-        if (sscanf(s, "%u:%llu", &k, &sel) != 2 || k > 7) return 2;
-        cfg[k] = sel | 0x20000;                                       /* user mode */
+    static uint64_t cfg[GROUPS][32];
+    int ngroups = 1;
+    for (char *s = i < argc ? argv[i] : NULL; s && *s; ) {
+        unsigned k; unsigned long long sel; int used = 0;
+        if (sscanf(s, "%u:%llu%n", &k, &sel, &used) != 2 || k > 7) return 2;
+        cfg[ngroups - 1][k] = sel | 0x20000;                          /* user mode */
+        s += used;
+        if (*s == ';') { if (++ngroups > GROUPS) return 2; s++; }
+        else if (*s == ',') s++;
+        else if (*s) return 2;
     }
+    epochs[0].from = 0; epochs[0].to = UINT64_MAX;
     FN(int, kpc_force_all_ctrs_set, int);
     FN(int, kpc_set_config, uint32_t, uint64_t *);
     FN(int, kpc_set_counting, uint32_t);
@@ -209,7 +221,7 @@ static int count_main(int argc, char **argv) {
     uint32_t n = 0;
     if (!tracing) {                       /* system call tracing needs no counters */
     CHECK(kpc_force_all_ctrs_set(1));
-    CHECK(kpc_set_config(2, cfg));
+    CHECK(kpc_set_config(2, cfg[0]));
     CHECK(kpc_set_counting(3));
     CHECK(kpc_set_thread_counting(3));
     CHECK(kperf_action_count_get(&n));
@@ -222,7 +234,7 @@ static int count_main(int argc, char **argv) {
     CHECK(sysctlbyname("kperf.kdebug.action", NULL, NULL, &action, sizeof action));
     CHECK(kperf_timer_count_get(&n));
     if (n < 1) CHECK(kperf_timer_count_set(1));
-    CHECK(kperf_timer_period_set(0, 10000000ULL * tb.denom / tb.numer));
+    CHECK(kperf_timer_period_set(0, (ngroups > 1 ? 1000000ULL : 10000000ULL) * tb.denom / tb.numer));
     CHECK(kperf_timer_action_set(0, 1));
     }
     kd(KERN_KDREMOVE, 0, NULL, NULL);
@@ -239,15 +251,25 @@ static int count_main(int argc, char **argv) {
     size_t mlen = (size_t)bi.nkdthreads * sizeof(kd_threadmap);
     kd_threadmap *map = malloc(mlen + 1);
     CHECK(kd(KERN_KDTHRMAP, 0, map, &mlen));
-    for (size_t j = 0; target_pid && j < mlen / sizeof *map; j++) if (map[j].pid == target_pid) { int h = set_find(map[j].thread, 1); if (h >= 0) set[h].pid = target_pid; }
+    for (size_t j = 0; (target_pid || scheduling) && j < mlen / sizeof *map; j++) if (scheduling || map[j].pid == target_pid) { int h = set_find(map[j].thread, 1); if (h >= 0) set[h].pid = map[j].pid; }
     free(map);
-    uint64_t t0 = mach_absolute_time();
+    uint64_t t0 = mach_absolute_time(), rotated = t0;
     printf("READY\n"); fflush(stdout);
     while (!stop) {
         struct pollfd p = {0, POLLIN, 0};
-        int asked = poll(&p, 1, 10) > 0;
+        int asked = poll(&p, 1, ngroups > 1 ? 2 : 10) > 0;
         drain(buf, &wrapped);
         if (tracing) fflush(stdout);
+        if (ngroups > 1 && (mach_absolute_time() - rotated) * tb.numer / tb.denom >= 8000000) {
+            int next = (epochs[epoch % EPOCHS].group + 1) % ngroups;
+            epochs[epoch % EPOCHS].to = mach_absolute_time();
+            kpc_set_config(2, cfg[next]);
+            rotated = mach_absolute_time();
+            epoch++;
+            epochs[epoch % EPOCHS].group = next;
+            epochs[epoch % EPOCHS].from = rotated;
+            epochs[epoch % EPOCHS].to = UINT64_MAX;
+        }
         if (!asked) continue;
         char line[64];
         ssize_t got = read(0, line, sizeof line);
@@ -280,12 +302,12 @@ int main(int argc, char **argv) {
     uid = su ? (uid_t)atoi(su) : 0; gid = sg ? (gid_t)atoi(sg) : 0;
     struct passwd *pw = getpwuid(uid);
     if (geteuid() || !uid || !pw) { fprintf(stderr, "perf: recorder must be started with sudo by a normal user\n"); return 1; }
-    if (argc < 3) return 2;
+    if (argc < 2 || (argc < 3 && strcmp(argv[1], "-sched"))) return 2;
     if (initgroups(pw->pw_name, gid)) { perror("initgroups"); return 1; }
     mach_timebase_info(&tb);
     fw = dlopen("/System/Library/PrivateFrameworks/kperf.framework/kperf", RTLD_LAZY);
     if (!fw) { fprintf(stderr, "perf: %s\n", dlerror()); return 1; }
-    if (!strcmp(argv[1], "-count") || !strcmp(argv[1], "-trace")) return count_main(argc, argv);
+    if (!strcmp(argv[1], "-count") || !strcmp(argv[1], "-trace") || !strcmp(argv[1], "-sched")) return count_main(argc, argv);
     dir = argv[1];
     struct stat ds;
     if (dir[0] != '/' || lstat(dir, &ds) || !S_ISDIR(ds.st_mode) || ds.st_uid != uid) { fprintf(stderr, "perf: bad work directory\n"); return 1; }

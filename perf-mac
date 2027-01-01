@@ -43,7 +43,7 @@ def base_name(event):
     return name
 
 
-def assign(names):
+def assign(names, quiet=False):
     """name list -> [(name, slot, selector, default_period)]. Slot = counter number - 2."""
     db, wanted = database(), []
     for n in names:
@@ -61,6 +61,8 @@ def assign(names):
                 out[index] = (n, slot, sel, period)
                 break
         else:
+            if quiet:
+                raise KeyError(n)
             die("no free counter for '%s'; ask for fewer events" % n)
     return [out[i] for i in range(len(names))]
 
@@ -205,7 +207,22 @@ def assign_cli(argv):
                 die("no CPU event number %s (see: perf list)" % n[1:])
             n = by_number[int(n[1:], 16)]
         names.append(n)
-    print(",".join("%d:%d" % (e[1], e[2]) for e in assign(names)))
+    # events that do not fit the counters together form further groups, which take turns
+    groups = [[]]
+    for i, n in enumerate(names):
+        assign([n])                                  # unsupported events fail here
+        try:
+            assign([m for _, m in groups[-1]] + [n], quiet=True)
+        except KeyError:
+            groups.append([])
+        groups[-1].append((i, n))
+    if len(groups) > 8:
+        die("too many hardware events")
+    out = [None] * len(names)
+    for g, members in enumerate(groups):
+        for (i, _), e in zip(members, assign([m for _, m in members])):
+            out[i] = "%d:%d:%d" % (g, e[1], e[2])
+    print(",".join(out))
     return 0
 
 
@@ -350,6 +367,61 @@ def trace(argv):
     return status[0]
 
 
+def sched(argv):
+    """`perf sched record`: context switches and wakeups of the whole machine, in the form
+    Linux's `perf sched latency|map|timehist|script` read."""
+    if argv[:1] == ["sched"]:
+        argv = argv[1:]
+    if not argv or not "record".startswith(argv[0]):
+        die("usage: perf sched record [-o FILE] [--] COMMAND")
+    o = Options(argv[1:], {"-a": "all", "--all-cpus": "all", "-q": "quiet"}, {"-o": "output", "--output": "output"})
+    if not o.command:
+        die("usage: perf sched record [-o FILE] [--] COMMAND")
+    if not os.path.exists(HELPER):
+        die("the recorder is not installed; run install.sh")
+    program = shutil.which(o.command[0])
+    if not program:
+        die("command not found: " + o.command[0])
+    out = os.path.abspath(o.get("output", "perf.data"))
+    now = lambda: time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)          # the clock of the events
+    with tempfile.TemporaryDirectory(prefix="macperf.", dir="/private/tmp") as work:
+        log = work + "/sched"
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        with open(log, "wb") as f:
+            helper = subprocess.Popen(["sudo", "-n", HELPER, "-sched"], stdin=subprocess.PIPE, stdout=f)
+        while helper.poll() is None and not os.path.getsize(log):
+            time.sleep(0.01)
+        if helper.poll() is not None:
+            die("scheduler tracing could not start")
+        rc = subprocess.call(o.command, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        end = now()
+        # make every CPU leave its idle thread once, which is how idle threads are told apart
+        busy = []
+        for _ in range(os.cpu_count()):
+            pid = os.fork()
+            if not pid:
+                until = time.monotonic() + 0.05
+                while time.monotonic() < until:
+                    pass
+                os._exit(0)
+            busy.append(pid)
+        for pid in busy:
+            os.waitpid(pid, 0)
+        time.sleep(0.05)
+        helper.stdin.close()
+        helper.wait()
+        signal.signal(signal.SIGINT, old)
+        if os.path.isfile(out):
+            os.replace(out, out + ".old")
+        n, wrapped = convert.convert_sched(log, out, end)
+    if wrapped:
+        print("perf: WARNING: trace buffer wrapped, events were lost", file=sys.stderr)
+    if not o.get("quiet"):
+        print("[ perf sched record: Captured and wrote %.3f MB %s (%d events) ]"
+              % (os.path.getsize(out) / 1e6, os.path.basename(out), n), file=sys.stderr)
+    return rc
+
+
 def install():
     subprocess.run(["make", "-s", "-C", SRC, "rec", "images.dylib"], check=True)
     rule = "%s ALL=(root) NOPASSWD: /Library/macperf/rec" % getpass.getuser()
@@ -385,12 +457,12 @@ def listing(argv):
 def main():
     argv = sys.argv[1:]
     sub = argv.pop(0) if argv else ""
-    commands = {"record": record, "assign": assign_cli, "trace": trace, "top": top, "list": listing}
+    commands = {"record": record, "assign": assign_cli, "trace": trace, "top": top, "sched": sched, "list": listing}
     if sub == "install":
         return install()
     if sub in commands:
         return commands[sub](argv)
-    die("usage: perf-mac {record|trace|top|list|assign|install}; everything else is in the perf binary")
+    die("usage: perf-mac {record|sched|trace|top|list|assign|install}; everything else is in the perf binary")
 
 
 if __name__ == "__main__":

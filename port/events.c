@@ -14,7 +14,10 @@
 #include <linux/perf_event.h>
 
 #define HELPER "/Library/macperf/rec"
-enum { V_CYCLES, V_INSTR, V_CFG0, V_TIME = V_CFG0 + 8, V_SWITCH, V_MIGRATE, V_FAULT, V_N };
+/* as in src/count.h */
+#define GROUPS 8
+#define MAXNAMES (8 * GROUPS)
+enum { V_CYCLES, V_INSTR, V_CFG0, V_TIME = V_CFG0 + 8 * GROUPS, V_SWITCH, V_MIGRATE, V_FAULT, V_RUN0, V_N = V_RUN0 + GROUPS };
 
 struct event { int used, value, cpu, pid; const char *hw; uint64_t raw; uint64_t read_format, id; };
 static struct event events[4096];
@@ -22,8 +25,8 @@ static int target, system_wide, running, dead;
 static pid_t helper;
 static FILE *to_helper, *from_helper;
 static uint64_t totals[256][V_N], elapsed, fetched_at;
-static char names[8][64];
-static int slots[8], nnames;
+static char names[MAXNAMES][64];
+static int slots[MAXNAMES], nnames, ngroups;     /* slot = group * 8 + counter */
 
 /* attr -> column of the helper's totals, or a CPU event that needs a counter */
 static int classify(const struct perf_event_attr *a, struct event *e) {
@@ -104,10 +107,9 @@ long macperf_syscall(long n, ...) {
 
 /* Ask perf-mac (which reads the CPU's event database) to place the events on counters. */
 static int assign_counters(char *spec, size_t n) {
-    char self[2048], cmd[8192];
+    char cmd[8192];
     extern char *macperf_front_end(void);
     int len = snprintf(cmd, sizeof cmd, "'%s' assign", macperf_front_end());
-    (void)self;
     for (int i = 0; i < nnames; i++) len += snprintf(cmd + len, sizeof cmd - len, " '%s'", names[i]);
     /* perf stat's SIGCHLD handler would take this helper's exit for the program's */
     struct sigaction ignore = { .sa_handler = SIG_DFL }, old;
@@ -118,12 +120,31 @@ static int assign_counters(char *spec, size_t n) {
     sigaction(SIGCHLD, &old, NULL);
     if (status || !spec[0]) return -1;
     spec[strcspn(spec, "\n")] = 0;
+    /* "group:counter:selector,..." becomes the helper's "counter:selector,...;..." */
+    char helper_spec[2048];
+    int used = 0, last = 0;
     char *s = spec;
+    ngroups = 1;
     for (int i = 0; i < nnames; i++) {
-        slots[i] = atoi(s);
+        int group, slot; unsigned long long selector;
+        if (!s || sscanf(s, "%d:%d:%llu", &group, &slot, &selector) != 3) return -1;
+        slots[i] = group * 8 + slot;
+        if (group + 1 > ngroups) ngroups = group + 1;
         s = strchr(s, ',');
-        if (s) s++; else if (i + 1 < nnames) return -1;
+        if (s) s++;
     }
+    for (last = 0; last < ngroups; last++) {
+        s = spec;
+        if (last) used += snprintf(helper_spec + used, sizeof helper_spec - used, ";");
+        for (int i = 0, first = 1; i < nnames; i++) {
+            int group, slot; unsigned long long selector;
+            sscanf(s, "%d:%d:%llu", &group, &slot, &selector);
+            if (group == last) { used += snprintf(helper_spec + used, sizeof helper_spec - used, "%s%d:%llu", first ? "" : ",", slot, selector); first = 0; }
+            s = strchr(s, ',');
+            if (s) s++;
+        }
+    }
+    snprintf(spec, n, "%s", helper_spec);
     return 0;
 }
 
@@ -142,12 +163,12 @@ int macperf_start(void) {
         int i = 0;
         while (i < nnames && strcmp(names[i], name)) i++;
         if (i == nnames) {
-            if (nnames == 8) { fprintf(stderr, "perf: at most 8 hardware events besides cycles and instructions\n"); exit(1); }
+            if (nnames == MAXNAMES) { fprintf(stderr, "perf: too many hardware events\n"); exit(1); }
             strcpy(names[nnames++], name);
         }
     }
     if (!any) return 0;
-    char spec[512] = "", pidarg[16];
+    char spec[2048] = "", pidarg[16];
     if (nnames && assign_counters(spec, sizeof spec)) { fprintf(stderr, "perf: cannot place these events on the counters\n"); exit(1); }
     int in[2], out[2];
     if (pipe(in) || pipe(out)) return -1;
@@ -182,7 +203,7 @@ static void fetch(void) {
     if (!running || (fetched_at && now_ms() - fetched_at < 30)) return;
     fputs("r\n", to_helper);
     fflush(to_helper);
-    char line[1024];
+    char line[4096];
     while (fgets(line, sizeof line, from_helper) && strncmp(line, "END", 3)) {
         char *s = line + 2, *end;
         if (line[0] == 'T') {
@@ -201,19 +222,26 @@ int macperf_read(int fd, void *buf, size_t size) {
     if (fd < 0 || fd >= 4096 || !events[fd].used) return -1;
     struct event *e = &events[fd];
     fetch();
-    int column = e->value;
+    int column = e->value, running_column = V_TIME;
     if (e->hw || e->raw) {
         char name[64];
         event_name(e, name, sizeof name);
         column = -1;
-        for (int i = 0; i < nnames; i++) if (!strcmp(names[i], name)) column = V_CFG0 + slots[i];
+        int group = 0;
+        for (int i = 0; i < nnames; i++) if (!strcmp(names[i], name)) { column = V_CFG0 + slots[i]; group = slots[i] / 8; }
+        running_column = V_RUN0 + group;
     }
     uint64_t v = 0, out[5];
     for (int c = 0; column >= 0 && c < 256; c++) if (e->cpu < 0 || e->cpu == c) v += totals[c][column];
+    uint64_t enabled = elapsed, running = elapsed;
+    if (ngroups > 1) {          /* the share of the followed threads' time this event was counted */
+        enabled = running = 0;
+        for (int c = 0; c < 256; c++) if (e->cpu < 0 || e->cpu == c) { enabled += totals[c][V_TIME]; running += totals[c][running_column]; }
+    }
     int n = 0;
     out[n++] = v;
-    if (e->read_format & PERF_FORMAT_TOTAL_TIME_ENABLED) out[n++] = elapsed;
-    if (e->read_format & PERF_FORMAT_TOTAL_TIME_RUNNING) out[n++] = elapsed;
+    if (e->read_format & PERF_FORMAT_TOTAL_TIME_ENABLED) out[n++] = enabled;
+    if (e->read_format & PERF_FORMAT_TOTAL_TIME_RUNNING) out[n++] = running;
     if (e->read_format & PERF_FORMAT_ID) out[n++] = e->id;
     if (e->read_format & PERF_FORMAT_LOST) out[n++] = 0;
     memset(buf, 0, size);

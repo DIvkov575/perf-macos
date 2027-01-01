@@ -192,6 +192,10 @@ def cstr(s):
     return b + bytes(-len(b) % 8)
 
 
+def cstr_field(s):
+    return s.encode("utf-8", "replace")[:15].ljust(16, b"\0")
+
+
 def write_perf_data(path, events, comm, maps, samples, callchain):
     """events: [(name, period, type, config)]; comm: {pid: name}; maps: [(pid, start, len, pgoff, file)];
     samples: [(event, pid, tid, time, ip, chain)]"""
@@ -324,3 +328,144 @@ def convert(workdir, outpath, events, default_comm, callchain):
     maps = [(pid, load, loaded[path][0], TEXT_OFF, loaded[path][1]) for pid, load, path in sorted(used)]
     write_perf_data(outpath, events, comm, maps, samples, callchain)
     return len(samples)
+
+
+# The tracepoints `perf sched` reads: name -> (id, [(C type, name, offset, size, signed)], print format)
+_STATE = ('prev_state=%s%s ==> next_comm=%s next_pid=%d next_prio=%d", REC->prev_comm, REC->prev_pid, REC->prev_prio, '
+          '(REC->prev_state & 255) ? __print_flags(REC->prev_state & 255, "|", {1, "S"}, {2, "D"}, {16, "X"}) : "R", '
+          '"", REC->next_comm, REC->next_pid, REC->next_prio')
+TRACEPOINTS = {
+    "sched_switch": (316, [("char", "prev_comm[16]", 8, 16, 0), ("pid_t", "prev_pid", 24, 4, 1), ("int", "prev_prio", 28, 4, 1),
+                           ("long", "prev_state", 32, 8, 1), ("char", "next_comm[16]", 40, 16, 0), ("pid_t", "next_pid", 56, 4, 1),
+                           ("int", "next_prio", 60, 4, 1)],
+                     '"prev_comm=%s prev_pid=%d prev_prio=%d ' + _STATE),
+    "sched_wakeup": (318, [("char", "comm[16]", 8, 16, 0), ("pid_t", "pid", 24, 4, 1), ("int", "prio", 28, 4, 1),
+                           ("int", "target_cpu", 32, 4, 1)],
+                     '"comm=%s pid=%d prio=%d target_cpu=%03d", REC->comm, REC->pid, REC->prio, REC->target_cpu'),
+    "sched_stat_runtime": (300, [("char", "comm[16]", 8, 16, 0), ("pid_t", "pid", 24, 4, 1), ("u64", "runtime", 32, 8, 0)],
+                           '"comm=%s pid=%d runtime=%Lu [ns]", REC->comm, REC->pid, (unsigned long long)REC->runtime'),
+}
+
+
+def tracing_data():
+    """The block Linux perf saves from tracefs so that tracepoint payloads can be decoded."""
+    def block(b):
+        return struct.pack("<Q", len(b)) + b
+
+    def field(t, n, off, size, signed):
+        return "\tfield:%s %s;\toffset:%d;\tsize:%d;\tsigned:%d;\n" % (t, n, off, size, signed)
+
+    header_page = (field("u64", "timestamp", 0, 8, 0) + field("local_t", "commit", 8, 8, 1)
+                   + field("int", "overwrite", 8, 1, 1) + field("char", "data", 16, 16368, 0))
+    common = [("unsigned short", "common_type", 0, 2, 0), ("unsigned char", "common_flags", 2, 1, 0),
+              ("unsigned char", "common_preempt_count", 3, 1, 0), ("int", "common_pid", 4, 4, 1)]
+    out = b"\x17\x08\x44tracing0.6\0" + struct.pack("<BBI", 0, 8, 16384)
+    out += b"header_page\0" + block(header_page.encode()) + b"header_event\0" + block(b"")
+    out += struct.pack("<II", 0, 1) + b"sched\0" + struct.pack("<I", len(TRACEPOINTS))
+    for name, (ident, fields, fmt) in TRACEPOINTS.items():
+        text = "name: %s\nID: %d\nformat:\n" % (name, ident)
+        text += "".join(field(*f) for f in common) + "\n" + "".join(field(*f) for f in fields)
+        out += block((text + "\nprint fmt: %s\n" % fmt).encode())
+    out += struct.pack("<IIQ", 0, 0, 0)          # no kallsyms, printk formats or saved names
+    return out + bytes(-len(out) % 8)
+
+
+def write_sched_data(path, records, names):
+    """records: [(time, cpu, tracepoint, tid of the running thread, payload after the common fields)];
+    names: {tid: (pid, comm)}"""
+    order = list(TRACEPOINTS)
+    stype = (1 << 16) | 2 | 4 | (1 << 7) | (1 << 8) | (1 << 10)
+    flags = (1 << 5) | (1 << 6) | (1 << 8) | (1 << 9) | (1 << 18)       # 18: sample_id_all
+
+    def attr(name):
+        return struct.pack("<IIQQQQQIIQ", 2, 64, TRACEPOINTS[name][0], 1, stype, 0, flags, 0, 0, 0)
+
+    ids = b"".join(struct.pack("<Q", i + 1) for i in range(len(order)))
+    attrs = b"".join(attr(n) + struct.pack("<QQ", 104 + 8 * i, 8) for i, n in enumerate(order))
+    data = bytearray()
+    for tid, (pid, comm) in sorted(names.items()):
+        trailer = struct.pack("<IIQIIQ", pid, tid, 1, 0, 0, 1)        # time 0 would mean "none"
+        data += rec(3, 2, struct.pack("<II", pid, tid) + cstr(comm) + trailer)
+    for time, cpu, name, tid, payload in records:
+        raw = struct.pack("<HBBi", TRACEPOINTS[name][0], 0, 0, tid) + payload
+        raw += bytes(-(len(raw) + 4) % 8)
+        ident = order.index(name) + 1
+        pid = names.get(tid, (tid, ""))[0]
+        data += rec(9, 1, struct.pack("<QIIQIIQI", ident, pid, tid, time, cpu, 0, 1, len(raw)) + raw)
+    data_off = 104 + len(ids) + len(attrs)
+    desc = struct.pack("<II", len(order), 64)
+    for i, name in enumerate(order):
+        s = cstr("sched:" + name)
+        desc += attr(name) + struct.pack("<II", 1, len(s)) + s + struct.pack("<Q", i + 1)
+    ncpu, arch = os.cpu_count(), cstr("aarch64")
+    feats = [(1, tracing_data()), (6, struct.pack("<I", len(arch)) + arch), (7, struct.pack("<II", ncpu, ncpu)), (12, desc)]
+    pos = data_off + len(data) + 16 * len(feats)
+    table, blobs = b"", b""
+    for _, blob in feats:
+        table += struct.pack("<QQ", pos, len(blob))
+        blobs += blob
+        pos += len(blob)
+    bits = sum(1 << f for f, _ in feats)
+    header = b"PERFILE2" + struct.pack("<QQQQQQQQQQQQ", 104, 80, 104 + len(ids), len(attrs), data_off, len(data), 0, 0, bits, 0, 0, 0)
+    with open(path, "wb") as f:
+        f.write(header + ids + attrs + data + table + blobs)
+
+
+def convert_sched(log, outpath, end):
+    """Helper output of `rec -sched` -> perf.data. Events after `end` (ns) only serve to tell
+    which unnamed threads are the idle ones. -> (number of events, buffer wrapped)"""
+    names, events, idle, wrapped = {}, [], set(), False
+    for line in open(log, errors="replace"):
+        p = line.rstrip("\n").split(" ")
+        if p[0] == "N" and len(p) >= 4:
+            names[int(p[1])] = (int(p[2]), " ".join(p[3:]))
+        elif p[0] == "S" and len(p) == 8:
+            v = [int(x) for x in p[1:]]
+            events.append(("S",) + tuple(v))
+            if v[4] & 0x80:
+                idle.add(v[2])
+        elif p[0] == "W" and len(p) == 6:
+            events.append(("W",) + tuple(int(x) for x in p[1:]))
+        elif p[0] == "W" and len(p) == 2:
+            wrapped = int(p[1]) > 0
+    # Linux numbers: idle is 0; threads that are not ours get 900000 and up, and no name
+    renumbered, threads = {}, {0: (0, "swapper")}
+
+    def thread(ident):
+        if ident in idle:
+            return 0
+        if ident not in renumbered:
+            small = ident < 900000 and ident in names
+            new = ident if small else 900000 + len(renumbered)
+            renumbered[ident] = new
+            threads[new] = names[ident] if ident in names else (new, "other")
+        return renumbered[ident]
+
+    events.sort(key=lambda e: e[1])
+    records, started = [], {}
+    for e in events:
+        if e[1] > end:
+            continue
+        if e[0] == "S":
+            _, t, cpu, prev, prev_prio, state, nxt, next_prio = e
+            prev, nxt = thread(prev), thread(nxt)
+            comm = lambda tid, cpu: "swapper/%d" % cpu if not tid else threads[tid][1]
+            if not state & 1 or not prev:                      # XNU TH_WAIT: it blocked
+                linux = 0
+            else:
+                linux = 16 if state & 0x10 else 2 if state & 8 else 1
+            if prev and cpu in started:
+                records.append((t, cpu, "sched_stat_runtime", prev,
+                                cstr_field(comm(prev, cpu)) + struct.pack("<iiQ", prev, 0, t - started[cpu])))
+            started[cpu] = t
+            records.append((t, cpu, "sched_switch", prev,
+                            cstr_field(comm(prev, cpu)) + struct.pack("<iiq", prev, prev_prio, linux)
+                            + cstr_field(comm(nxt, cpu)) + struct.pack("<ii", nxt, next_prio)))
+        else:
+            _, t, cpu, waker, woken, prio = e
+            waker, woken = thread(waker), thread(woken)
+            if woken:
+                records.append((t, cpu, "sched_wakeup", waker,
+                                cstr_field(threads[woken][1]) + struct.pack("<iiii", woken, prio, cpu, 0)))
+    write_sched_data(outpath, records, {t: v for t, v in threads.items() if t})
+    return len(records), wrapped

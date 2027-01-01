@@ -16,6 +16,11 @@ def edit(path, old, new):
 for name in ["ftrace", "kallsyms", "list", "record", "top", "kvm", "inject", "mem", "data", "c2c", "daemon"]:
     edit("Build", "perf-y += builtin-%s.o\n" % name, "")
 edit("Build", "perf-bench-y += builtin-bench.o\n", "")
+# tracepoint commands: only sched has its events emulated
+for name in ["kmem", "kwork", "lock", "timechart"]:
+    edit("Build", "perf-$(CONFIG_LIBTRACEEVENT) += builtin-%s.o\n" % name, "")
+edit("Build", "  perf-$(CONFIG_TRACE) += builtin-trace.o\n", "")
+edit("Build", "  perf-$(CONFIG_TRACE) += trace/beauty/\n", "")
 edit("Build", "perf-bench-y += bench/\n", "perf-bench-y += stubs.o\n")
 edit("Build", "perf-test-y += tests/\n", "perf-test-y += stubs-test.o\n")
 edit("Build", "perf-test-y += arch/\n", "")
@@ -82,6 +87,14 @@ edit("util/cpumap.c", "static int cpu__get_topology_int(int cpu, const char *nam
 # no CPU ID register access: say so quietly instead of warning
 edit("arch/arm64/util/header.c", "char *get_cpuid_str(struct perf_pmu *pmu)\n{\n", "char *get_cpuid_str(struct perf_pmu *pmu)\n{\n\treturn strdup(\"0x0000000061000000\");\n")
 
+edit("arch/arm64/util/Build", "perf-util-$(CONFIG_LIBTRACEEVENT) += kvm-stat.o\n", "")
+
 # trace: system calls, implemented by perf-mac
 edit("perf.c", "\t{ \"kvm\",\tcmd_kvm,\t0 },\n", "\t{ \"kvm\",\tcmd_kvm,\t0 },\n\t{ \"trace\",\tcmd_trace,\t0 },\n")
+edit("perf.c", "defined(HAVE_LIBTRACEEVENT) && (defined(HAVE_LIBAUDIT_SUPPORT)", "0 && (defined(HAVE_LIBAUDIT_SUPPORT)")
 edit("perf.c", "\tif (strstarts(cmd, \"trace\")) {", "\tif (0 && strstarts(cmd, \"trace\")) {")
+
+# sched: record is ours; latency, map, timehist, script and replay are Linux's
+edit("builtin-sched.c", "\tif (!strcmp(argv[0], \"script\")) {", "\tif (strlen(argv[0]) > 2 && strstarts(\"record\", argv[0])) {\n\t\treturn macperf_sched_record(argc, argv);\n\t} else if (!strcmp(argv[0], \"script\")) {")
+edit("builtin-sched.c", "#include \"builtin.h\"\n", "#include \"builtin.h\"\nint macperf_sched_record(int argc, const char **argv);\n#include \"mac-sem.h\"\n")
+shutil.copy(port + "/mac-sem.h", perf + "mac-sem.h")
