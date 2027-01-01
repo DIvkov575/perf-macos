@@ -44,9 +44,9 @@ static int owned_by_user(int pid) {
            kp.kp_eproc.e_ucred.cr_uid == uid && kp.kp_eproc.e_pcred.p_svuid == uid && !(kp.kp_proc.p_flag & P_SUGID);
 }
 
-typedef struct { uint64_t tid, ts, pc, frames[MAXF]; int ev, pid, want, have, live; } pend;
+typedef struct { uint64_t tid, ts, pc, frames[MAXF]; int ev, pid, want, have, live, kernel; } pend;
 static pend pends[1024];
-static struct { uint64_t tid, ts, pc; int ev, pid, live, ustack; } cpu[256];
+static struct { uint64_t tid, ts, pc; int ev, pid, live, ustack, kernel; } cpu[256];
 static FILE *out;
 static const char *dir;
 static long nsamples, fired[8];
@@ -55,7 +55,7 @@ static mach_timebase_info_data_t tb;
 
 static void emit(pend *p) {
     if (!p->live) return;
-    fprintf(out, "%d %d %llu %llu %llx", p->ev, p->pid, p->tid, p->ts * tb.numer / tb.denom, p->pc);
+    fprintf(out, "%d %d %llu %llu %llx", p->ev + (p->kernel ? 16 : 0), p->pid, p->tid, p->ts * tb.numer / tb.denom, p->pc);
     for (int i = 0; i < p->have && i < p->want; i++) fprintf(out, " %llx", p->frames[i]);
     fputc('\n', out);
     p->live = 0; nsamples++; fired[p->ev & 7]++;
@@ -108,11 +108,13 @@ static void handle(const kd_buf *e) {
     unsigned c = e->cpuid & 255, id = e->debugid & ~3u, fn = e->debugid & 3;
     if (id == ID(6, 0) && fn == 1) {                              /* overflow interrupt */
         unsigned counter = (e->a1 >> 32) & 0xffff;
-        cpu[c].ustack = 0;
+        cpu[c].ustack = 0; cpu[c].kernel = 0;
         cpu[c].live = counter < 16; cpu[c].pid = -1;
         cpu[c].tid = e->tid; cpu[c].ts = e->ts; cpu[c].pc = e->a3; cpu[c].ev = slot_ev[counter & 15];
     } else if (timer_mode && id == ID(0, 0) && fn == 1) {          /* timer sample begins */
-        cpu[c].live = 1; cpu[c].ustack = 0; cpu[c].pid = -1; cpu[c].tid = e->tid; cpu[c].ts = e->ts; cpu[c].pc = 0; cpu[c].ev = 0;
+        cpu[c].live = 1; cpu[c].ustack = 0; cpu[c].pid = -1; cpu[c].tid = e->tid; cpu[c].ts = e->ts; cpu[c].pc = 0; cpu[c].ev = 0; cpu[c].kernel = 0;
+    } else if (id == ID(2, 5) && cpu[c].live && cpu[c].tid == e->tid) {   /* kernel stack header */
+        cpu[c].kernel = e->a2 > 0;
     } else if (id == ID(1, 1) && cpu[c].live && cpu[c].tid == e->tid) {   /* PERF_TI_DATA */
         cpu[c].pid = (int)e->a1;
     } else if (id == ID(0, 0) && fn == 2 && cpu[c].live && cpu[c].tid == e->tid) {  /* release kernels log no handler-end event */
@@ -122,7 +124,7 @@ static void handle(const kd_buf *e) {
             pend *p = slot(cpu[c].tid);
             emit(p);
             p->live = 1; p->ev = cpu[c].ev; p->pid = cpu[c].pid; p->ts = cpu[c].ts; p->pc = cpu[c].pc;
-            p->want = p->have = 0;
+            p->want = p->have = 0; p->kernel = cpu[c].kernel;
         }
     } else if (id == ID(2, 6)) {                                  /* user stack header */
         cpu[c].ustack = 1;                       /* this block delivers a stack, it is not a new sample */
@@ -393,7 +395,7 @@ int main(int argc, char **argv) {
     uint32_t nact = 0;
     CHECK(kperf_action_count_get(&nact));
     if (nact < 1) CHECK(kperf_action_count_set(1));
-    CHECK(kperf_action_samplers_set(1, 1 | (stacks || timer_mode ? 8 : 0)));   /* a timer sample has no other PC */
+    CHECK(kperf_action_samplers_set(1, 1 | (stacks || timer_mode ? 8 : 0) | (timer_mode ? 4 : 0)));   /* a timer sample has no other PC */
     CHECK(kperf_action_filter_set_by_pid(1, -1));
     if (ev) CHECK(kpc_set_actionid(2, act));
     else {
@@ -450,6 +452,10 @@ int main(int argc, char **argv) {
             }
             if (changed) {                       /* new periods only take effect across a restart */
                 kpc_set_counting(0);
+                len = NBUF * sizeof *buf;        /* samples still buffered belong to the old period */
+                CHECK(kd(KERN_KDREADTR, 0, buf, &len));
+                for (size_t i = 0; i < len; i++) handle(&buf[i]);
+                for (int i = 0; i < 1024; i++) emit(&pends[i]);
                 kpc_set_period(2, per);
                 kpc_set_counting(2);
                 for (int k = 0; k < 8; k++) if (act[k]) fprintf(out, "P %d %llu\n", slot_ev[k + 2], per[k]);

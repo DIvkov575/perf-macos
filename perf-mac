@@ -159,7 +159,7 @@ def record(argv):
         graph = True
     names = [n for v in o.all("event") for n in v.split(",")]
     count, freq = o.get("count"), o.get("freq")
-    timer = not names and count is None or names == ["cpu-clock"]
+    timer = not names and count is None or names in (["cpu-clock"], ["cpu-clock:u"])
     args, attached = target_args(o, "record")
     if graph:
         args.append("-g")
@@ -182,6 +182,11 @@ def record(argv):
         if freq is not None:
             args += ["-F", str(number(freq, "frequency"))]
         events = [(e[0], p, 0, i) for i, (e, p) in enumerate(zip(chosen, periods))]
+    # counters overflow in user mode only, and Linux says so with ":u"
+    if not timer:
+        events = [(e[0] if e[0].endswith(":u") else e[0] + ":u",) + e[1:] for e in events]
+    elif names and names[0].endswith(":u"):
+        events = [("cpu-clock:u",) + events[0][1:]]
     out = os.path.abspath(o.get("output", "perf.data"))
     if os.path.isfile(out):
         os.replace(out, out + ".old")

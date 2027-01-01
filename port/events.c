@@ -48,8 +48,9 @@ static int classify(const struct perf_event_attr *a, struct event *e) {
         return -1;
     }
     if (a->type == PERF_TYPE_HARDWARE) {
-        if (c == PERF_COUNT_HW_CPU_CYCLES) { e->value = V_CYCLES; return 0; }
-        if (c == PERF_COUNT_HW_INSTRUCTIONS) { e->value = V_INSTR; return 0; }
+        /* the two fixed counters count user and kernel; user alone takes a configurable one */
+        if (c == PERF_COUNT_HW_CPU_CYCLES) { e->value = a->exclude_kernel ? V_CFG0 : V_CYCLES; e->hw = a->exclude_kernel ? "CORE_ACTIVE_CYCLE" : NULL; return 0; }
+        if (c == PERF_COUNT_HW_INSTRUCTIONS) { e->value = a->exclude_kernel ? V_CFG0 : V_INSTR; e->hw = a->exclude_kernel ? "INST_ALL" : NULL; return 0; }
         if (c < sizeof hardware / sizeof *hardware && hardware[c]) { e->value = V_CFG0; e->hw = hardware[c]; return 0; }
         return -1;
     }
@@ -67,6 +68,8 @@ static int classify(const struct perf_event_attr *a, struct event *e) {
 }
 
 static int event_name(const struct event *e, char *out, size_t n) {
+    /* one name per hardware event, or asking twice would take two counters */
+    if (!e->hw && (e->raw == 0x8c || e->raw == 0x02)) return snprintf(out, n, "%s", e->raw == 0x8c ? "INST_ALL" : "CORE_ACTIVE_CYCLE");
     if (e->hw) return snprintf(out, n, "%s", e->hw);
     return snprintf(out, n, "r%llx", (unsigned long long)e->raw);
 }
@@ -74,6 +77,12 @@ static int event_name(const struct event *e, char *out, size_t n) {
 static long macperf_open(struct perf_event_attr *attr, int pid, int cpu) {
     struct event e = { .used = 1, .cpu = cpu, .read_format = attr->read_format };
     if (classify(attr, &e) || (attr->read_format & PERF_FORMAT_GROUP)) { errno = ENOENT; return -1; }
+    if (e.value == V_CFG0) {
+        /* macOS lets configurable counters count user code only. EACCES is what Linux says
+         * when kernel counting is not allowed: perf then retries as "event:u" and says so. */
+        if (attr->exclude_user) { errno = ENOENT; return -1; }
+        if (!attr->exclude_kernel) { errno = EACCES; return -1; }
+    }
     if (attr->sample_period) { errno = EOPNOTSUPP; return -1; }        /* sampling is perf-mac's job */
     for (int i = 0; pid > 0 && i < 4096; i++)
         if (events[i].used && events[i].pid > 0 && events[i].pid != pid) {

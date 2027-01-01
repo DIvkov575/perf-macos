@@ -134,7 +134,10 @@ static unsigned long long thread_id(uint64_t tid) {
     if (seen_thread[h].batch != batch) {
         char name[64] = "";
         seen_thread[h].batch = batch;
-        proc_name(pid, name, sizeof name);
+        /* the process may exit while its events are still being read: remember its name */
+        static struct { int pid; char name[20]; } known[1024];
+        if (proc_name(pid, name, sizeof name) > 0) { name[15] = 0; known[pid % 1024].pid = pid; strcpy(known[pid % 1024].name, name); }
+        else if (known[pid % 1024].pid == pid) strcpy(name, known[pid % 1024].name);
         name[15] = 0;
         for (char *s = name; *s; s++) if (*s == '\n' || *s == '\r') *s = ' ';
         if (name[0] && strcmp(name, seen_thread[h].name)) {

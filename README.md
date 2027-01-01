@@ -40,15 +40,17 @@ Any program running as you can then sample your own processes, including ones al
 - `-p` and `-a` cover only your own processes. `trace` hides setuid children, except one that
   exits within about 10 ms. `stat` counts them, as a total only.
 - Apple system binaries (/bin, /usr/bin) cannot be launched under `record`.
+- Sampled time inside the kernel is shown as `[k]` at one unnamed address: macOS does not say
+  where in the kernel it was. Functions without a symbol are shown as addresses.
 - `cache-misses` means L1 data load misses, not last-level misses.
 - Hardware `cycles` samples show where time goes, but their total includes interrupt overhead.
 - `stat`: more hardware events than counters take turns, and Linux scales them and prints the
   share of time each was counted. `cycles` and `instructions` are always exact. One `-p`
   process at a time. Raw events are `rNNN` with the Apple event number. Hardware events other
-  than cycles and instructions count user space only. Do not run two `perf` measurements at once.
+  than cycles and instructions can only count user code; perf labels them `:u`, as on Linux. Do not run two `perf` measurements at once.
 - `sched`: covers the whole machine, but only your processes are named. Others are `other`, with
   made-up thread numbers, as are processes that live under about 10 ms. Priorities are macOS's
-  (higher is more urgent).
+  (higher is more urgent). A wakeup's `target_cpu` is -1: macOS does not log it.
 - Symbols are cached in `~/.cache/macperf-symbols`.
 - `port/compat` holds stand-ins for Linux headers. `elf.h` there is from glibc (LGPL).
   `perf` itself is GPLv2 and is fetched at build time.

@@ -4,6 +4,8 @@ import bisect, ctypes, glob, hashlib, os, struct, subprocess, tempfile
 
 ARM64 = 0x0100000C
 CONTEXT_USER = (1 << 64) - 512
+CONTEXT_KERNEL = (1 << 64) - 128
+KERNEL_IP = 0xFFFF800000000000
 # symbol files live here, not next to perf.data, so a recording can be moved or renamed
 SYMBOLS = os.path.expanduser("~/.cache/macperf-symbols")
 
@@ -31,7 +33,7 @@ def parse_macho(read, base=0):
     magic, _, _, _, ncmds, _, _, _ = struct.unpack("<8I", read(base, 32))
     if magic != 0xFEEDFACF:
         raise ValueError("not a 64-bit Mach-O")
-    segs, sects, symtab, off = {}, {}, None, base + 32
+    segs, sects, symtab, starts, off = {}, {}, None, None, base + 32
     for _ in range(ncmds):
         cmd, size = struct.unpack("<II", read(off, 8))
         data = read(off, size)
@@ -46,8 +48,10 @@ def parse_macho(read, base=0):
                 sects[name, sname] = (addr, ssize, soff)
         elif cmd == 2:
             symtab = struct.unpack_from("<4I", data, 8)
+        elif cmd == 0x26:                           # LC_FUNCTION_STARTS
+            starts = struct.unpack_from("<2I", data, 8)
         off += size
-    return segs, sects, symtab
+    return segs, sects, symtab, starts
 
 
 def thin_offset(f):
@@ -88,13 +92,40 @@ def symbols(read, symtab, strx_base, sym_base, lo, hi):
     return out
 
 
+def function_starts(blob, vm):
+    """The addresses where functions begin: ULEB128 deltas from the start of __TEXT."""
+    out, address, value, shift = [], vm, 0, 0
+    for byte in blob:
+        value |= (byte & 127) << shift
+        shift += 7
+        if not byte & 128:
+            if not value:
+                break
+            address += value
+            out.append(address)
+            value = shift = 0
+    return out
+
+
+def frameless_leaf(code):
+    """True if the function calls nothing and never saves x29/x30: then the link register
+    is its caller, and no frame record says so."""
+    for (w,) in struct.iter_unpack("<I", code[:len(code) & ~3]):
+        if w & 0xFC000000 == 0x94000000 or w & 0xFEFFF000 == 0xD63F0000:       # bl, blr*
+            return False
+        if w & 0xFE407FFF == 0xA8007BFD:                                        # stp x29, x30
+            return False
+    return len(code) >= 4
+
+
 def load_image(path, load):
-    """-> (text_vmaddr, text_size, text_bytes, {addr: name}, {elf_section: bytes})"""
+    """-> (text_vmaddr, text_size, text_bytes, {addr: name}, {elf_section: bytes}, [function starts])"""
     dwarf = {}
     if not 0x180000000 <= load < 0x300000000:
         read = file_reader(path)
-        segs, sects, st = parse_macho(read)
+        segs, sects, st, fs = parse_macho(read)
         vm, vmsize, fileoff, filesize = segs["__TEXT"]
+        bounds = function_starts(read(*fs), vm) if fs else []
         text = read(fileoff, filesize)
         syms = symbols(read, st, 0, 0, vm, vm + vmsize) if st else {}
         dsym = os.path.join(path + ".dSYM", "Contents/Resources/DWARF", os.path.basename(path))
@@ -107,7 +138,7 @@ def load_image(path, load):
             dsym = found[0] if found else None
         if dsym:
             dread = file_reader(dsym)
-            _, dsects, _ = parse_macho(dread)
+            _, dsects, _, _ = parse_macho(dread)
             for (seg, name), (_, size, off) in dsects.items():
                 if seg == "__DWARF":
                     elf = "." + name[2:]
@@ -116,24 +147,28 @@ def load_image(path, load):
     else:
         # In the dyld shared cache, which every process (us too) maps at the same address.
         mem = lambda off, size: ctypes.string_at(off, size)
-        segs, sects, st = parse_macho(mem, load)
+        segs, sects, st, fs = parse_macho(mem, load)
         vm, vmsize = segs["__TEXT"][:2]
         myslide = load - vm
         text = ctypes.string_at(load, vmsize)
         lv, _, lf, _ = segs["__LINKEDIT"]
         link = lv + myslide - lf
         syms = symbols(mem, st, link, link, vm, vm + vmsize)
-    return vm, vmsize, text, syms, dwarf
+        bounds = function_starts(mem(link + fs[0], fs[1]), vm) if fs else []
+    return vm, vmsize, text, syms, dwarf, bounds
 
 
 TEXT_OFF = 0x10000
 
 
-def write_elf(out, vm, vmsize, text, syms, dwarf):
+def write_elf(out, vm, vmsize, text, syms, dwarf, bounds):
     addrs = sorted(syms)
+    # a symbol ends where the next function begins, so unnamed functions keep no name
+    ends = sorted(set(addrs) | set(bounds))
     strtab, symtab = bytearray(b"\0"), bytearray(24)
     for i, a in enumerate(addrs):
-        end = addrs[i + 1] if i + 1 < len(addrs) else vm + vmsize
+        j = bisect.bisect_right(ends, a)
+        end = ends[j] if j < len(ends) else vm + vmsize
         symtab += struct.pack("<IBBHQQ", len(strtab), 0x12, 0, 1, a, end - a)
         strtab += syms[a] + b"\0"
     body = vmsize                  # left as a hole; fill_text() adds the sampled functions
@@ -169,9 +204,8 @@ def write_elf(out, vm, vmsize, text, syms, dwarf):
         f.write(b"".join(headers))
 
 
-def fill_text(elf, vm, vmsize, text, syms, hits):
+def fill_text(elf, vm, vmsize, text, starts, hits):
     """Write the code of every function containing one of the addresses in hits."""
-    starts = sorted(syms)
     with open(elf, "r+b") as f:
         for a in hits:
             i = bisect.bisect_right(starts, a)
@@ -216,11 +250,15 @@ def write_perf_data(path, events, comm, maps, samples, callchain):
         data += rec(3, 2, struct.pack("<II", pid, tid) + cstr(comm.get(pid, "?")[:15]))
     for pid, start, size, pgoff, file in maps:
         data += rec(10, 2, struct.pack("<IIQQQIIQQII", pid, pid, start, size, pgoff, 0, 0, 0, 0, 5, 2) + cstr(file))
-    for ev, pid, tid, time, ip, chain, weight in sorted(samples, key=lambda s: s[3]):
+    for ev, pid, tid, time, ip, chain, weight, kernel in sorted(samples, key=lambda s: s[3]):
+        # macOS does not say where in the kernel: one unnamed kernel address, above user frames
+        if kernel:
+            ip = KERNEL_IP
         body = struct.pack("<QQIIQQ", ev + 1, ip, pid, tid & 0xFFFFFFFF, time, weight)
         if callchain:
-            body += struct.pack("<QQ", len(chain) + 1, CONTEXT_USER) + struct.pack("<%dQ" % len(chain), *chain)
-        data += rec(9, 2, body)
+            entries = ([CONTEXT_KERNEL, KERNEL_IP] if kernel else []) + [CONTEXT_USER] + chain
+            body += struct.pack("<Q%dQ" % len(entries), len(entries), *entries)
+        data += rec(9, 1 if kernel else 2, body)
     data_off = attrs_off + len(attrs)
     desc = struct.pack("<II", len(events), 64)
     for i, event in enumerate(events):
@@ -260,7 +298,10 @@ def convert(workdir, outpath, events, default_comm, callchain):
         if p and p[0] == "P":
             period[int(p[1])] = int(p[2])
         elif len(p) >= 5:
-            raw.append((int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4], 16), [int(x, 16) & 0x7FFFFFFFFFFF for x in p[5:]], period[int(p[0])]))
+            kernel, ev = divmod(int(p[0]), 16)
+            if kernel and events[ev][0].endswith(":u"):
+                continue
+            raw.append((ev, int(p[1]), int(p[2]), int(p[3]), int(p[4], 16), [int(x, 16) & 0x7FFFFFFFFFFF for x in p[5:]], period[ev], kernel))
     for pid in {r[1] for r in raw}:
         rows = images.get(pid, {})
         for load, path in cached:                      # same address in every process
@@ -278,15 +319,15 @@ def convert(workdir, outpath, events, default_comm, callchain):
         load, slide, path = rows[i]
         if path not in loaded and path not in failed:
             try:
-                vm, vmsize, text, syms, dwarf = load_image(path, load)
-                key = hashlib.sha1(path.encode() + text).hexdigest()[:16]
+                vm, vmsize, text, syms, dwarf, bounds = load_image(path, load)
+                key = hashlib.sha1(b"2" + path.encode() + text).hexdigest()[:16]
                 dest = os.path.join(SYMBOLS, key)
                 os.makedirs(dest, exist_ok=True)
                 elf = os.path.join(dest, os.path.basename(path))
                 if not os.path.exists(elf):
-                    write_elf(elf, vm, vmsize, text, syms, dwarf)
-                loaded[path] = (vmsize, elf, vm, sorted(syms))
-                contents[path] = (text, syms)
+                    write_elf(elf, vm, vmsize, text, syms, dwarf, bounds)
+                loaded[path] = (vmsize, elf, vm, sorted(set(syms) | set(bounds)))
+                contents[path] = text
             except Exception as e:
                 failed.add(path)
                 print("perf: no symbols for %s: %s" % (path, e))
@@ -302,8 +343,20 @@ def convert(workdir, outpath, events, default_comm, callchain):
         _, _, vm, addrs = loaded[path]
         return path, bisect.bisect_right(addrs, addr - load + vm)
 
+    def leaf_without_frame(pid, addr):
+        found = function(pid, addr)
+        if not found:
+            return False
+        path, index = found
+        _, _, vm, starts = loaded[path]
+        if not 0 < index <= len(starts):
+            return False
+        lo = starts[index - 1]
+        hi = starts[index] if index < len(starts) else vm + loaded[path][0]
+        return hi - lo <= 0x10000 and frameless_leaf(contents[path][lo - vm:hi - vm])
+
     used, samples = set(), []
-    for ev, pid, tid, time, pc, frames, weight in raw:
+    for ev, pid, tid, time, pc, frames, weight, kernel in raw:
         if not pc:                                     # timer sample: the stack's top is the PC
             if not frames:
                 continue
@@ -313,7 +366,7 @@ def convert(workdir, outpath, events, default_comm, callchain):
             # kperf layout: [pc, return addresses..., link register]. A leaf function has no
             # frame of its own, so its caller is only in the link register.
             body, lr = frames[1:-1], frames[-1]
-            if lr and (not body or lr != body[0]) and function(pid, lr) not in (None, function(pid, pc)):
+            if lr and not kernel and (not body or lr != body[0]) and leaf_without_frame(pid, pc):
                 body = [lr] + body
             chain += [a for a in body if a]
         for a in (chain if callchain else chain[:1]):
@@ -321,10 +374,10 @@ def convert(workdir, outpath, events, default_comm, callchain):
             if hit:
                 used.add((pid,) + hit)
                 hits.setdefault(hit[1], set()).add(a - hit[0] + loaded[hit[1]][2])
-        samples.append((ev, pid, tid, time, pc, chain, weight))
+        samples.append((ev, pid, tid, time, pc, chain, weight, kernel))
     for path, addrs in hits.items():
         vmsize, elf, vm, _ = loaded[path]
-        fill_text(elf, vm, vmsize, *contents[path], addrs)
+        fill_text(elf, vm, vmsize, contents[path], loaded[path][3], addrs)
     maps = [(pid, load, loaded[path][0], TEXT_OFF, loaded[path][1]) for pid, load, path in sorted(used)]
     write_perf_data(outpath, events, comm, maps, samples, callchain)
     return len(samples)
@@ -466,6 +519,6 @@ def convert_sched(log, outpath, end):
             waker, woken = thread(waker), thread(woken)
             if woken:
                 records.append((t, cpu, "sched_wakeup", waker,
-                                cstr_field(threads[woken][1]) + struct.pack("<iiii", woken, prio, cpu, 0)))
+                                cstr_field(threads[woken][1]) + struct.pack("<iiii", woken, prio, -1, 0)))      # -1: macOS does not log the target CPU
     write_sched_data(outpath, records, {t: v for t, v in threads.items() if t})
     return len(records), wrapped

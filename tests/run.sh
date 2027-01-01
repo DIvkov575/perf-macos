@@ -9,9 +9,11 @@ clang -g -O1 "$here/kids.c" -L. -lchase -o kids || exit 1
 clang -g -O1 "$here/spin.c" -o spin || exit 1
 clang -O2 "$here/work.c" -o work || exit 1
 clang -O1 "$here/pingpong.c" -o pingpong || exit 1
+clang -O1 -g "$here/syscalls.c" -o syscalls || exit 1
+clang -O1 "$here/names.c" -o names && strip -x names || exit 1
 clang++ -std=c++17 -g -O1 "$here/v.cpp" -o v || exit 1
 fail=0
-check() { name=$1; shift; if "$@" >check.log 2>&1; then echo "ok    $name"; else echo "FAIL  $name"; tail -5 check.log; fail=1; fi; }
+check() { name=$1; shift; if "$@" >check.log 2>&1; then echo "ok    $name"; else echo "FAIL  $name: $*" | cut -c1-200; tail -5 check.log; head -12 out 2>/dev/null; fail=1; fi; }
 has() { grep -qE -- "$1" "$2"; }
 report() { f=$1; shift; perf report -i "$f" --stdio --no-children "$@" 2>/dev/null; }
 
@@ -59,7 +61,7 @@ rm -f truth; perf stat -x , -e $many ./work > out 2>&1; want=$(awk '{s += $3} EN
 n=$(awk -F, '$3 == "instructions" {print $1}' out)
 check "rotation: every event counted" sh -c '! grep -q "not " out && test $(grep -c . out) -ge 18'
 check "rotation: instructions stay exact" awk "BEGIN { d = (${n:-0} - $want) / $want; exit !(d < 0.01 && d > -0.01) }"
-n=$(awk -F, '$3 == "branches" {print $1}' out)
+n=$(awk -F, '$3 == "branches:u" {print $1}' out)
 check "rotation: scaled branches (20%)" test "${n:-0}" -gt 960000000 -a "${n:-0}" -lt 1460000000
 
 /usr/bin/top -l 0 >/dev/null 2>&1 & root=$!
@@ -68,10 +70,29 @@ perf script -i sc.data > out 2>/dev/null
 n=$(grep -c 'sched_switch: prev_comm=pingpong ' out); check "sched: ping-pong switches" test "$n" -ge 3900 -a "$n" -le 4600
 n=$(grep -c 'sched_wakeup: comm=pingpong ' out); check "sched: ping-pong wakeups" test "$n" -ge 3900 -a "$n" -le 4600
 check "sched: other users are unnamed" sh -c '! grep -qE "comm=(top|WindowServer|launchd|kernel_task) " out'
+check "sched: wakeup target CPU is not guessed" sh -c 'grep -q "target_cpu=-01" out && ! grep -qE "target_cpu=[0-9]" out'
 check "sched latency" sh -c 'perf sched latency -i sc.data 2>/dev/null | grep -qE "pingpong.*ms"'
 check "sched timehist" sh -c 'perf sched timehist -i sc.data 2>/dev/null | grep -q "pingpong\["'
 check "sched map" sh -c 'perf sched map -i sc.data 2>/dev/null | grep -q "=> pingpong"'
 check "sched replay" sh -c 'perf sched replay -i sc.data -r 1 2>/dev/null | grep -q "#1  :"'
+
+# labels say what was counted: ":u" is user code only, no suffix includes the kernel
+perf stat -x , -e instructions,branches,cycles ./syscalls > out 2>&1
+check "stat: user-only events are marked :u" has ',branches:u,' out
+check "stat: fixed counters are not marked" sh -c 'grep -q ",instructions," out && grep -q ",cycles," out'
+perf stat -x , -e instructions,instructions:u,r8c ./syscalls > out 2>&1
+all=$(awk -F, '$3 == "instructions" {print $1}' out); user=$(awk -F, '$3 == "instructions:u" {print $1}' out); raw=$(awk -F, '$3 == "r8c:u" {print $1}' out)
+check "stat: kernel work is only in the unmarked count" test "${all:-0}" -gt $((${user:-0} * 20))
+check "stat: same event twice gives the same count" test "${user:-1}" = "${raw:-2}"
+
+perf record -o k.data -- ./syscalls >/dev/null 2>&1; report k.data > out
+check "record: kernel time is shown as kernel" has '[5-9][0-9]\.[0-9]+% +syscalls +\[unknown\] +\[k\]' out
+perf record -e cpu-clock:u -o u.data -- ./syscalls >/dev/null 2>&1; report u.data > out
+check "record cpu-clock:u leaves the kernel out" sh -c 'grep -q "cpu-clock:u" out && ! grep -q "\[k\]" out'
+perf record -e cycles -o y.data -- ./app >/dev/null 2>&1
+check "record: hardware events are marked :u" sh -c 'perf evlist -i y.data | grep -qx cycles:u'
+perf record -o n.data -- ./names >/dev/null 2>&1; report n.data --sort sym > out
+check "a stripped function is not given its neighbour's name" sh -c '! grep -q "visible_neighbour" out && grep -qE "(9[0-9]|100)\.[0-9]+% +\[\.\] 0x" out'
 
 r=$(echo hi | perf stat -e instructions sh -c 'read x; echo $x; exit 3' 2>/dev/null); rc=$?
 check "stat keeps stdin and exit code" test "$rc $r" = "3 hi"
