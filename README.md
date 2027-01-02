@@ -1,63 +1,67 @@
-# perf for macOS (Apple Silicon)
+# perf for macOS: what is missing or unfaithful
 
-The real Linux `perf` (v6.12), built as a native macOS binary, with a recorder written on
-Apple's `kperf`. No virtual machine.
+Compared with Linux perf v6.12. The comparison is against Linux's source and documentation, not
+a running Linux machine. Tested only on an M2 Max with macOS 26.5.1. Install: `./install.sh`.
 
-    ./install.sh               # builds and installs `perf` to ~/.local/bin
-    ./install.sh --uninstall
+`report`, `annotate`, `script`, `diff`, `evlist`, `stat` and `sched` (except `sched record`) are
+Linux's code. `record`, `sched record`, `top`, `trace` and `list` are rewrites.
 
-    perf record [-e EVENTS -c PERIOD | -F HZ] [-g] [-p PID | -a] [-C CPUS] [-o FILE] [-- ./program]
-    perf report | annotate | script | diff | evlist    # Linux perf's own code and screens
-    perf stat ...                                      # Linux perf's own code, options and output
-    perf top [-a] [-p PID] [-d SECONDS] [-F HZ] [-g] [-z] [--stdio]
-    perf sched record [--] ./program
-    perf sched latency | timehist | map | script | replay   # Linux perf's own code
-    perf trace [-s] [-p PID] [-e NAMES] [-o FILE] [-- ./program]
-    perf list
+## Missing commands
+`lock`, `kmem`, `kwork`, `timechart`, `mem`, `c2c`, `kvm`, `probe`, `ftrace`, `inject`, `data`,
+`bench`, `test`, `kallsyms`, `daemon`.
 
-`record` with no `-e` samples `cpu-clock` at 4000 Hz. `tests/run.sh` checks the installed tool.
+## All commands
+- No kernel symbols, kernel call stacks, tracepoints (other than the three `sched` ones) or probes.
+- No DWARF or LBR call graphs. Frame pointers only.
+- Configurable counters count user code only, so most events are marked `:u`. `:k` does not work.
+- Only your own processes can be targeted. Apple's binaries in /bin and /usr/bin cannot be
+  launched under `record`.
+- Do not run two measurements at once.
 
-The first install asks for your password once. It puts a root-owned recorder in
-`/Library/macperf` and adds `/etc/sudoers.d/macperf`, so recording never asks again.
-Any program running as you can then sample your own processes, including ones already running.
+## record
+- The default event is `cycles:u`, not `cycles`: time in the kernel is not sampled. Sampling the
+  counter that includes the kernel crashed macOS (kernel panic), because macOS uses it itself.
+  Use `-e cpu-clock` to see kernel time.
+- `-F` with hardware events, the default included, is approximate: the period is adjusted every
+  100 ms, so a core going from idle to busy gets a burst. Each sample carries its true weight.
+- No precise sampling (`:P`, `:p`). Samples can land a few instructions late.
+- `cpu-clock` shows kernel time as `[k]` at one unnamed address.
+- The caller of a leaf function is added from the link register, only when the function makes no
+  call and saves no frame.
+- Options not implemented: `--filter` `--exclude-perf` `-t` `--tid` `-u` `--uid` `-r` `--realtime` `--no-buffering` `-i` `--no-inherit` `--strict-freq` `-m` `--mmap-pages` `-v` `--verbose` `-s` `--stat` `-d` `--data` `--phys-data` `--data-page-size` `--code-page-size` `-T` `--timestamp` `-P` `--period` `--sample-cpu` `--sample-identifier` `-n` `--no-samples` `-R` `--raw-samples` `-B` `--no-buildid` `-N` `--no-buildid-cache` `-G` `--cgroup` `-b` `--branch-any` `-j` `--branch-filter` `-W` `--weight` `--namespaces` `--all-cgroups` `--transaction` `--per-thread` `-D` `--delay` `-I` `--intr-regs` `--user-regs` `--running-time` `-k` `--clockid` `-S` `--snapshot` `--aux-sample` `--proc-map-timeout` `--switch-events` `--vmlinux` `--buildid-all` `--buildid-mmap` `--aio` `--affinity` `--mmap-flush` `-z` `--compression-level` `--all-kernel` `--all-user` `--kernel-callchains` `--user-callchains` `--timestamp-filename` `--timestamp-boundary` `--switch-output` `--switch-output-event` `--switch-max-files` `--dry-run` `--synth` `--tail-synthesize` `--overwrite` `--kcore` `--max-size` `--num-thread-synthesize` `--pfm-events` `--control` `--threads` `--debuginfod` `--off-cpu` `--setup-filter`
 
-## What is Linux perf and what is not
-- Linux perf's own code: `report`, `annotate`, `script`, `diff`, `evlist`, `config`, `version`, `stat`, and every `sched` subcommand except `record`.
-  For `stat`, `port/events.c` stands in for `perf_event_open`, on top of exact per-thread counting
-  at every context switch. For `sched`, `sched record` writes macOS scheduler events as Linux's
-  `sched:sched_switch`, `sched_wakeup` and `sched_stat_runtime` tracepoints (libtraceevent 1.8.7).
-- Written for macOS, printing in Linux perf's layouts: `record`, `sched record`, `top`, `trace`,
-  `list`. The layouts were copied from Linux perf's source; they have not been compared side by
-  side with a Linux machine. Option names follow Linux. An option that is not implemented is an
-  error.
-- `trace` shows BSD system calls. macOS logs the first four arguments; any others show as `...`.
-  Flags and pointers are numbers, not names. Paths are the ones the kernel looked up, which can
-  differ from the text passed in when a symlink is involved.
-- `top` samples without pause. Older samples lose 1/8 of their weight per refresh, as in Linux;
-  `-z` shows only the latest interval. Keys: arrows, page up and down, `q`. It cannot annotate
-  or zoom.
+## top
+- The default event is `cpu-clock`, not `cycles`. No `-e`.
+- A rewrite of the screen: no annotate, zoom, filter or help. Keys are arrows, page up/down, `q`.
+- It rebuilds the report once per refresh from the samples so far.
+- Options not implemented: `-c` `--count` `-C` `--cpu` `-e` `--event` `--filter` `-E` `--entries` `-f` `--count-filter` `--group-sort-idx` `-i` `--inherit` `-k` `--vmlinux` `--ignore-vmlinux` `--kallsyms` `-m` `--mmap-pages` `-t` `--tid` `-u` `--uid` `-r` `--realtime` `--sym-annotate` `-K` `--hide_kernel_symbols` `-U` `--hide_user_symbols` `--demangle-kernel` `-D` `--dump-symtab` `-v` `--verbose` `-s` `--sort` `--fields` `--show-nr-samples` `--show-total-period` `--dsos` `--comms` `--symbols` `-M` `--disassembler-style` `--addr2line` `--objdump` `--prefix` `--prefix-strip` `--source` `--asm-raw` `--call-graph` `--children` `--max-stack` `--ignore-callees` `--percent-limit` `--percentage` `-w` `--column-widths` `--proc-map-timeout` `-b` `--branch-any` `-j` `--branch-filter` `--branch-history` `--raw-trace` `-H` `--hierarchy` `--overwrite` `--force` `--num-thread-synthesize` `--namespaces` `-G` `--cgroup` `--all-cgroups` `--switch-on` `--switch-off` `--show-on-off-events` `--stitch-lbr` `--pfm-events`
 
-## Missing
-- `lock`, `mem`, `c2c`, `kmem`, `kwork`, `timechart`, `kvm`, `probe`, `ftrace`, `inject`, `data`, `bench`, `test`.
-- Kernel samples and stacks, tracepoints, context-switch and other kernel events.
-- DWARF and LBR call graphs (frame pointers only).
+## trace
+- BSD system calls only. No Mach traps, page faults or other events.
+- Only the first 4 arguments are logged; the rest show as `...`.
+- Flags and pointers are numbers, not names. Zero arguments are left out.
+- Paths are the ones the kernel looked up, which can differ from the text passed in (symlinks).
+- A very short program can show `?` or its parent's name.
+- Options not implemented: `-a` `--all-cpus` `--event` `--filter` `-D` `--delay` `-t` `--tid` `-u` `--uid` `-G` `--cgroup` `--filter-pids` `-v` `--verbose` `--no-inherit` `-m` `--mmap-pages` `-C` `--cpu` `--duration` `--sched` `--failure` `-i` `--input` `-T` `--time` `--comm` `-S` `--with-summary` `--errno-summary` `--tool_stats` `-f` `--force` `-F` `--pf` `--syscalls` `--call-graph` `--kernel-syscall-graph` `--max-events` `--switch-on` `--switch-off` `--show-on-off-events` `--max-stack` `--min-stack` `--print-sample` `--proc-map-timeout` `--sort-events` `--libtraceevent_print` `--map-dump`
 
-## Limits
-- Tested on M2 Max, macOS 26.5.1. Uses Apple's private kperf interface.
-- `-p` and `-a` cover only your own processes. `trace` hides setuid children, except one that
-  exits within about 10 ms. `stat` counts them, as a total only.
-- Apple system binaries (/bin, /usr/bin) cannot be launched under `record`.
-- Sampled time inside the kernel is shown as `[k]` at one unnamed address: macOS does not say
-  where in the kernel it was. Functions without a symbol are shown as addresses.
-- `cache-misses` means L1 data load misses, not last-level misses.
-- Hardware `cycles` samples show where time goes, but their total includes interrupt overhead.
-- `stat`: more hardware events than counters take turns, and Linux scales them and prints the
-  share of time each was counted. `cycles` and `instructions` are always exact. One `-p`
-  process at a time. Raw events are `rNNN` with the Apple event number. Hardware events other
-  than cycles and instructions can only count user code; perf labels them `:u`, as on Linux. Do not run two `perf` measurements at once.
-- `sched`: covers the whole machine, but only your processes are named. Others are `other`, with
-  made-up thread numbers, as are processes that live under about 10 ms. Priorities are macOS's
-  (higher is more urgent). A wakeup's `target_cpu` is -1: macOS does not log it.
-- Symbols are cached in `~/.cache/macperf-symbols`.
-- `port/compat` holds stand-ins for Linux headers. `elf.h` there is from glibc (LGPL).
-  `perf` itself is GPLv2 and is fetched at build time.
+## stat (Linux's code, emulated counters)
+- Event groups (`-e '{a,b}'`) do not work.
+- `-p` takes one process at a time.
+- `cycles:u` and `instructions:u` use a different counter from `cycles` and `instructions`.
+- More events than counters take turns and are scaled estimates, as on Linux.
+- Events by name: only the generic names. Other CPU events need the raw form `rNNN`.
+- `ref-cycles`, `bus-cycles`, stalled-cycle events and uncore events do not exist here.
+- `cache-misses` and `cache-references`: misses means L1 data load misses; references is not there.
+- Setuid programs started by your command are counted in the totals.
+
+## sched
+- `sched record` takes only `-o` and `-q`.
+- Other users' processes show as `other` with made-up thread numbers, and so can programs that
+  live under about 10 ms. Thread numbers of 900000 and up are renumbered.
+- `target_cpu` of a wakeup is -1: macOS does not log it.
+- Priorities are macOS's (higher is more urgent).
+- `prev_state` is translated from macOS thread states: only R, S, D and X appear.
+
+## list
+- Shows fewer events and sections than Linux. No tracepoints, metrics or PMU listings.
+- Takes no filter argument. Options not implemented: `-d` `--desc` `--no-desc` `-v` `--long-desc` `--debug` `--details` `--deprecated` `--unit` `-j` `--json` `-o` `--output`

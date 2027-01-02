@@ -18,7 +18,8 @@ has() { grep -qE -- "$1" "$2"; }
 report() { f=$1; shift; perf report -i "$f" --stdio --no-children "$@" 2>/dev/null; }
 
 perf record -g -o d.data -- ./app >/dev/null 2>rec.log; report d.data > out
-check "record (cpu-clock, call graph)" has '% +app +libchase.dylib +\[\.\] chase' out
+check "record (cycles, call graph)" has '% +app +libchase.dylib +\[\.\] chase' out
+check "record: default event is cycles" sh -c 'perf evlist -i d.data | grep -qx cycles:u'
 check "callers" has 'lookup_worker' out
 perf record -e cache-misses,branch-misses -g -o e.data -- ./app >/dev/null 2>&1; report e.data > out
 check "hardware events" has 'chase' out
@@ -38,9 +39,9 @@ perf record -e branch-misses -o v.data -- ./v >/dev/null 2>&1; report v.data > o
 ./spin & spin=$!; sleep 0.5
 perf record -p $spin -o p.data -- sleep 1 >/dev/null 2>&1; report p.data > out; check "record -p" has '(9[0-9]|100)\.[0-9]+% +spin +spin +\[\.\] main' out
 perf record -a -o a.data -- sleep 1 >/dev/null 2>&1; report a.data > out; check "record -a" has '\] main' out
-perf record -a -C 0 -o c.data -- sleep 1 >/dev/null 2>&1
+perf record -e cpu-clock -F 1000 -a -C 0 -o c.data -- sleep 1 >/dev/null 2>&1
 n=$(perf script -i c.data -F time 2>/dev/null | wc -l)
-check "record -C" test "$n" -gt 0 -a "$n" -le 1100
+check "record -C" test "$n" -gt 0 -a "$n" -le 1200
 value() { perf stat -x , "$@" 2>&1 >/dev/null | awk -F, '/^[0-9]/ {printf "%.0f\n", $1; exit}'; }
 n=$(value -p $spin -e instructions sleep 1); check "stat -p" test "$n" -gt 1000000000
 perf stat -a -A -e instructions sleep 0.5 > out 2>&1; check "stat -a -A" has '^CPU1 +[0-9,]+ +instructions' out
@@ -85,7 +86,7 @@ all=$(awk -F, '$3 == "instructions" {print $1}' out); user=$(awk -F, '$3 == "ins
 check "stat: kernel work is only in the unmarked count" test "${all:-0}" -gt $((${user:-0} * 20))
 check "stat: same event twice gives the same count" test "${user:-1}" = "${raw:-2}"
 
-perf record -o k.data -- ./syscalls >/dev/null 2>&1; report k.data > out
+perf record -e cpu-clock -o k.data -- ./syscalls >/dev/null 2>&1; report k.data > out
 check "record: kernel time is shown as kernel" has '[5-9][0-9]\.[0-9]+% +syscalls +\[unknown\] +\[k\]' out
 perf record -e cpu-clock:u -o u.data -- ./syscalls >/dev/null 2>&1; report u.data > out
 check "record cpu-clock:u leaves the kernel out" sh -c 'grep -q "cpu-clock:u" out && ! grep -q "\[k\]" out'

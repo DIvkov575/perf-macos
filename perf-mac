@@ -157,9 +157,11 @@ def record(argv):
         if o.get("callgraph") != "fp":
             die("only --call-graph=fp is available")
         graph = True
-    names = [n for v in o.all("event") for n in v.split(",")]
+    names = [n for v in o.all("event") for n in v.split(",")] or ["cycles"]   # Linux's default event
     count, freq = o.get("count"), o.get("freq")
-    timer = not names and count is None or names in (["cpu-clock"], ["cpu-clock:u"])
+    if count is None and freq is None:
+        freq = "4000"                                       # and its default rate
+    timer = names in (["cpu-clock"], ["cpu-clock:u"])
     args, attached = target_args(o, "record")
     if graph:
         args.append("-g")
@@ -172,10 +174,12 @@ def record(argv):
     else:
         if freq is not None and count is not None:
             die("use -F or -c, not both")
-        chosen = assign(names or ["cycles"])
+        chosen = assign(names)
         periods = [number(count, "-c") if count is not None else e[3] for e in chosen]
-        if freq is not None:      # start sparse: the recorder tunes down to the rate within a few windows
-            periods = [e[3] * 20 for e in chosen]
+        if freq is not None:
+            # the recorder tunes towards the rate every 100 ms. Events other than cycles start sparse,
+            # so that a frequent one does not flood the first window (1M cycles is already about 4 kHz)
+            periods = [e[3] if e[0].startswith(("cycles", "cpu-cycles")) else e[3] * 20 for e in chosen]
         if min(periods) < 1000:
             die("-c must be at least 1000")
         args += ["-e", ",".join("%d:%d:%d" % (e[1], e[2], p) for e, p in zip(chosen, periods))]
